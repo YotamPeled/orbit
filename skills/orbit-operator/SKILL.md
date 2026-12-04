@@ -113,15 +113,7 @@ description says which fields its answer carries.
   host answers, never you); a declined confirmation is `refused` and nothing was
   written. `running` means a job was started: `evidence.job_id` is its handle, and
   `orbit_job_wait` returns the final envelope as the job record's `result`.
-  `source` is `{commit, age_s, lag_note}` for the git-sync checkout the call read:
-  `age_s` is seconds since the sync time git-sync recorded when its record beside the
-  checkout can be read, and then a sync that fetched nothing new resets it too, so a
-  large value says the sidecar has not synced for that long -- neither lag nor the
-  commit's age; when the record is there but cannot be read it is that file's own
-  change time; when there is no record it is the time the checkout's HEAD file was
-  last written, so then a large value says only that HEAD has not been written for
-  that long; `lag_note` carries
-  the bound on the lag itself.
+  `source` is `{commit, age_s, lag_note}` for the git-sync checkout the call read (`age_s` is seconds since the last recorded sync or HEAD write; `lag_note` gives the sync lag bound).
 - **Document**: one thing fetched whole -- a rendered manifest, a catalog schema, the
   platform's health, a job record. Its fields are its own, named in the tool's
   description, and there is no `items` to page. A job record's `status` is the job's,
@@ -132,17 +124,7 @@ description says which fields its answer carries.
 
 ## How the desk prints a value
 
-A value from the server is printed as the server sent it, with the changes that keep a
-value from passing for the desk's own words: a byte with no printable form is written
-as its name (`\x0a` for a line break, `\u2028`; an emoji is printable and prints as
-itself); a backslash the value contains is doubled; `(` and `)` in a value always carry
-a backslash, and `,` `:` `;` carry one where the desk could have written them -- followed
-by a space, or at the end of the value -- so `a,b` and `10:30` print as they are and
-`healthy state\:` at the end of a value is the value's own colon; one of the desk's
-reserved phrases (the labels of its own summary line, `code=` and `what_failed=` among
-them, and `requires role `, `token holds `, `outside typed origin `) carries a backslash
-wherever it starts inside a value, not only at the beginning. Read through the
-backslashes; `--json` gives the untouched document.
+In human mode the desk escapes control characters, backslashes, punctuation delimiters (`( ) , : ;`), and reserved summary labels (`code=`, `what_failed=`, `requires role `, `token holds `, `outside typed origin `) with backslashes so server strings cannot spoof desk lines. Pass `--json` to get the untouched JSON document.
 
 ## What you do not have
 

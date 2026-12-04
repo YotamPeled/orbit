@@ -16,6 +16,7 @@ import logging
 import math
 import os
 import re
+import socket
 import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -1888,9 +1889,38 @@ async def async_main(argv: list[str] | None = None, *, stdin: TextIO | None = No
     return EXIT_USAGE
 
 
+_ORIG_GETADDRINFO = socket.getaddrinfo
+
+
+def _install_node_ip_override(target_host: str | None = None) -> None:
+    """Honor ORBIT_NODE_IP when DNS records for the platform host are not yet present."""
+    ip = (os.environ.get("ORBIT_NODE_IP") or "").strip()
+    if not ip:
+        return
+
+    def _pinned(host: Any, *args: Any, **kwargs: Any) -> Any:
+        h = host.decode("ascii", "ignore") if isinstance(host, bytes) else str(host)
+        if target_host and h == target_host:
+            return _ORIG_GETADDRINFO(ip, *args, **kwargs)
+        try:
+            return _ORIG_GETADDRINFO(host, *args, **kwargs)
+        except socket.gaierror:
+            return _ORIG_GETADDRINFO(ip, *args, **kwargs)
+
+    socket.getaddrinfo = _pinned  # type: ignore[assignment]
+
+
 def main(argv: list[str] | None = None) -> int:
+    raw = list(sys.argv[1:] if argv is None else argv)
+    url_host: str | None = None
+    for i, tok in enumerate(raw):
+        if tok == "--url" and i + 1 < len(raw):
+            url_host = urlparse(raw[i + 1]).hostname
+        elif tok.startswith("--url="):
+            url_host = urlparse(tok.split("=", 1)[1]).hostname
+    _install_node_ip_override(url_host)
     try:
-        return anyio.run(async_main, list(sys.argv[1:] if argv is None else argv))
+        return anyio.run(async_main, raw)
     except SystemExit as e:
         return 0 if e.code is None else int(e.code)
 

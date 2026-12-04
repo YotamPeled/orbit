@@ -165,15 +165,27 @@ def _plan_evidence(plan: applier.Plan, *, mode: str) -> dict[str, Any]:
     }
 
 
+def _ref_label(ref: applier.ObjectRef) -> str:
+    return f"{ref.kind} {ref.namespace}/{ref.name}" if ref.namespace else f"{ref.kind} {ref.name}"
+
+
 def _summary(results: list[applier.ObjectResult], dry: bool) -> str:
     counts: dict[str, int] = {}
     for r in results:
         counts[r.result] = counts.get(r.result, 0) + 1
-    text = ", ".join(f"{n} {k}" for k, n in sorted(counts.items())) or "nothing to do"
+    applied_refs = [r for r in results if r.result == "applied"]
+    parts = []
+    for k, n in sorted(counts.items()):
+        if k == "applied" and 1 <= n <= 10:
+            names = ", ".join(_ref_label(r.ref) for r in applied_refs)
+            parts.append(f"{n} applied ({names})")
+        else:
+            parts.append(f"{n} {k}")
+    text = ", ".join(parts) or "nothing to do"
     for r in results:
         if r.result == "applied" and r.reason and "a hand edit:" in r.reason:
-            text += f"; {r.ref.kind} {r.ref.namespace}/{r.ref.name}: {r.reason}"
+            text += f"; {_ref_label(r.ref)}: {r.reason}"
     failed = next((r for r in results if r.result == "failed"), None)
     if failed is not None:
-        text += f"; stopped at {failed.ref.kind} {failed.ref.namespace}/{failed.ref.name}: {failed.reason}"
+        text += f"; stopped at {_ref_label(failed.ref)}: {failed.reason}"
     return f"dryRun=All: {text}" if dry else text

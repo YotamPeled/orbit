@@ -11,6 +11,13 @@ apply`) — `make verify` stage6 then proves the live platform is the committed 
 
 ## Unreleased
 
+## v1.0.6 (2026-12-04) — agent ergonomics & alert/reconcile clarity
+
+- `orbit_alerts_active` filters Prometheus/kube-prometheus-stack's internal `InfoInhibitor` (`severity: none`) watchdog meta-alert while keeping real alerts and `Watchdog`.
+- `orbit_deploy_reconcile` names applied/drifted object references directly in its `apply` step detail (up to 10 objects) so agents see which resource changed without a second `orbit_platform_diff` call.
+- The `orbit` desk CLI honors `ORBIT_NODE_IP` when platform DNS records are not yet present.
+- Trimmed redundant prose in `skills/orbit-operator/SKILL.md` while keeping all operational rules intact.
+
 ## v1.0.5 (2026-10-15) — the first public release
 
 The code of v1.0.4, published as a public repository with a history that begins here.

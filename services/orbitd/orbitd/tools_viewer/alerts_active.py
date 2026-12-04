@@ -69,6 +69,11 @@ def _active(row: dict[str, Any]) -> bool:
         state = status.get("state")
         if state and state not in ("active", "unprocessed"):
             return False
+    labels = row.get("labels") or {}
+    if isinstance(labels, dict):
+        # kube-prometheus-stack's internal Alertmanager inhibition sentinel carries no fault
+        if labels.get("alertname") == "InfoInhibitor" and labels.get("severity") == "none":
+            return False
     return True
 
 
