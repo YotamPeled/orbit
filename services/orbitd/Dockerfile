@@ -4,6 +4,14 @@
 #   docker buildx build -f services/orbitd/Dockerfile .
 FROM python:3.13-slim
 
+# The release this image is built from, and it is required: a build that does not name it
+# stops here, before anything is downloaded. /healthz reports it (orbitd/__init__.py) and
+# the commit gate compares every commit's core pin with it; an image without one would
+# refuse every commit (orbitd/gate.py), so it is never built.
+#   docker buildx build -f services/orbitd/Dockerfile --build-arg ORBITD_VERSION=v1.1.0 .
+ARG ORBITD_VERSION
+RUN test -n "$ORBITD_VERSION" || { echo "ORBITD_VERSION is not set: build with --build-arg ORBITD_VERSION=<release tag>" >&2; exit 1; }
+
 RUN apt-get update \
     && apt-get install -y --no-install-recommends git openssl ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
@@ -54,9 +62,6 @@ COPY scripts/ship.sh scripts/monitor-commit.sh scripts/features-commit.sh script
 RUN chmod 755 /app/scripts/* \
     && pip install --no-cache-dir /app PyYAML
 
-# The release this image is built from; /healthz reports it (orbitd/__init__.py).
-#   docker buildx build -f services/orbitd/Dockerfile --build-arg ORBITD_VERSION=v0.33.0 .
-ARG ORBITD_VERSION=
 ENV ORBITD_VERSION=${ORBITD_VERSION}
 
 USER 10001

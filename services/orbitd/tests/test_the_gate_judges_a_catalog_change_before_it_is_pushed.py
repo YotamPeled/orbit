@@ -116,6 +116,6 @@ def test_a_cluster_that_does_not_answer_is_not_a_pass(world, monkeypatch):
 
 
 def test_a_build_with_no_gate_says_it_checked_nothing(fake_backends):
-    """A development build has no version and no copy of core: it cannot check, and says
-    so instead of calling the entry fine."""
+    """A process with no copy of core (a bare checkout, a unit test) cannot check, and
+    says so instead of calling the entry fine."""
     assert catalog_tool.precheck_entry(fake_backends, "demo", entry()) == (True, catalog_tool.NOT_CHECKED)

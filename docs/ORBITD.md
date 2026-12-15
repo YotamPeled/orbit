@@ -345,8 +345,12 @@ httpx2, with the official SDK client negotiating via `server/discover`.
 Build the image from the repository root (the context has to include `scripts/`):
 
 ```
-docker buildx build --platform linux/amd64 -f services/orbitd/Dockerfile   --build-arg ORBITD_VERSION=v0.33.0 -t ghcr.io/<owner>/orbitd:v0.33.0 --push .
+docker buildx build --platform linux/amd64,linux/arm64 -f services/orbitd/Dockerfile   --build-arg ORBITD_VERSION=v1.1.0 -t ghcr.io/<owner>/orbitd:v1.1.0 --push .
 ```
+
+One tag for both architectures. `ORBITD_VERSION` is required: a build without it stops at
+its first step, and an image that names no release would refuse every commit (the gate
+judges a commit with the checks of the release it runs, and cannot say which that is).
 
 The image installs helm v3.19.0 (official tarball, sha256-pinned, no plugins) so
 orbitd can `helm template` the service chart for the shadow diff. Helm's cache

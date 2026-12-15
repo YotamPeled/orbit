@@ -64,6 +64,11 @@ def break_it(root: Path, message: str = "a rendered file edited by hand") -> str
     return commit(root, message)
 
 
+def commit_file(root: Path, rel: str, text: str) -> str:
+    (root / rel).write_text(text)
+    return commit(root, f"add {rel}")
+
+
 def alerts(state) -> list[dict]:
     return [c for c in state.backends.alertmanager.calls if c.get("path") == "/api/v2/alerts"]
 
@@ -180,14 +185,52 @@ def test_a_check_that_could_not_be_decided_refuses_nothing_for_good(world, monke
     assert not verdict.blocks and verdict.good == newer
 
 
-def test_a_build_that_does_not_know_what_it_is_has_no_gate(world, tmp_path):
+def test_a_process_with_no_copy_of_core_has_no_gate(world, tmp_path):
+    """A bare checkout or a unit test: nothing to check a commit with. Whatever its
+    version says, and only then, the gate is off."""
     state, root, head, _ = world
     break_it(root)
-    for kwargs in ({"version": "unreleased", "core": REPO}, {"version": VERSION, "core": tmp_path / "no-core"}):
-        g = CommitGate(state, state_dir=tmp_path / "s", scratch=tmp_path, **kwargs)
+    for version in (VERSION, "unreleased"):
+        g = CommitGate(state, version=version, core=tmp_path / "no-core", state_dir=tmp_path / "s", scratch=tmp_path)
         verdict = g.evaluate()
         assert not verdict.enabled and not verdict.blocks and verdict.note
         assert state.backends.instance.pinned is None
+
+
+def test_an_image_that_names_no_release_refuses_every_commit(world, tmp_path):
+    """The break this catches: an image built without ORBITD_VERSION used to switch the
+    gate off and apply whatever main held. It carries its copy of core, so it is not a
+    development build: it refuses the commit (a good one too) and applies nothing."""
+    state, root, head, _ = world
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    g = CommitGate(state, version="unreleased", core=REPO, state_dir=tmp_path / "state", scratch=scratch)
+    state.commit_gate = g
+    verdict = g.evaluate()
+    assert verdict.enabled and verdict.blocks and verdict.refused and not verdict.undecided
+    assert verdict.head == head and verdict.good is None and verdict.check == "version"
+    assert "ORBITD_VERSION" in verdict.sentence
+    repo = state.backends.instance
+    assert repo.pinned is not None and repo.pinned != root and repo.pinned_commit == ""
+    assert not (repo.require() / "catalog").exists(), "desired state is unreadable, never the unjudged commit"
+    assert alerts(state) and alerts(state)[-1]["json"][0]["labels"]["check"] == "version"
+    assert not (tmp_path / "state" / STATE_FILE).exists(), "a refusal about the build is not a verdict on the commit"
+    step = deploy_module._gate_step(state)
+    assert step is not None and step.status == "failed" and "version" in step.detail
+
+
+def test_an_image_that_names_no_release_keeps_the_last_good_commit_running(world, tmp_path):
+    """What ran keeps running: the tree a versioned build accepted earlier stays the one
+    read, and a newer commit is not judged (and not applied) by the unversioned build."""
+    state, root, head, gate = world
+    assert gate().evaluate().good == head                     # a versioned build accepted HEAD
+    newer = commit_file(root, "catalog/note.txt", "a later commit")
+    g = CommitGate(state, version="unreleased", core=REPO, state_dir=tmp_path / "state", scratch=tmp_path / "scratch")
+    verdict = g.evaluate()
+    assert verdict.refused and verdict.head == newer and verdict.good == head and verdict.check == "version"
+    repo = state.backends.instance
+    assert repo.pinned_commit == head and not (repo.require() / "catalog" / "note.txt").exists()
+    assert json.loads((tmp_path / "state" / STATE_FILE).read_text())["good"] == head
 
 
 def test_a_job_waiting_for_its_commit_is_told_why_it_is_not_applied(world):

@@ -95,7 +95,7 @@ def _said(result: Any) -> str:
 
 
 PRECHECK_SCRIPT_S = 180
-NOT_CHECKED = "no commit gate in this build (a development build), so the entry was not checked"
+NOT_CHECKED = "no commit gate in this build (it carries no copy of orbit-core), so the entry was not checked"
 
 
 def precheck_entry(state: AppState, project: str, entry: dict[str, Any]) -> tuple[bool, str]:
@@ -106,8 +106,9 @@ def precheck_entry(state: AppState, project: str, entry: dict[str, Any]) -> tupl
     spliced in with this build's catalog editor, the manifests regenerated with this
     build's generator, and the gate's own chain of checks run on the result, in this
     process, as the gate runs it. Refused: (False, the editor's, the generator's or the
-    failing check's sentence). Accepted: (True, ""). With no gate (a development build has
-    no version and no copy of core) nothing can be checked: (True, NOT_CHECKED).
+    failing check's sentence). Accepted: (True, ""). With no gate (a process that carries
+    no copy of core: a bare checkout, a unit test) nothing can be checked: (True,
+    NOT_CHECKED). An image that names no release has a gate, and its chain refuses.
 
     Before this, a change the generator accepted and the gate refused (more memory than
     the node has, two components on one path, a secret nobody declared) landed on main

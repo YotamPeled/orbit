@@ -24,9 +24,15 @@ first start on a refused commit) nothing is applied until one passes.
 A check that could not be decided for a reason that is not the commit's (the cluster did
 not answer) is tried again on the next evaluation and refuses nothing permanently.
 
-The gate is on only in a build that knows what it is: it has a version and carries its
-copy of orbit-core. A development build has neither and says so once; it reads the
-checkout directly, as before the gate existed.
+The gate is off only in a process that carries no copy of orbit-core (a bare checkout of
+core, a unit test): it has nothing to check a commit with, says so once, and reads the
+checkout directly. An IMAGE always carries its copy, so an image is never in that state.
+
+An image that does not know its release (ORBITD_VERSION was blank, or not a release's
+shape, when it was built) cannot tell which orbit-core a commit must match. It is not a
+development build and the gate is not off for it: it REFUSES every commit, like any
+other refusal (the last good commit's tree stays the one that is read, or nothing at
+all), until an image that names its release takes over.
 """
 
 from __future__ import annotations
@@ -58,6 +64,12 @@ ALERT_TTL_S = 600        # each evaluation while refused re-raises the alert for
 UPGRADE_GRACE_S = 900
 ACTOR = "orbitd"
 TOOL = "commit-gate"
+# The refusal of a build that names no release: not a check of the chain (no commit can
+# pass it), so it carries a name of its own wherever a refusal names its check.
+VERSION_CHECK = "version"
+UNVERSIONED = ("this orbitd image names no release (ORBITD_VERSION was blank or not a release tag when it "
+               "was built), so it cannot tell which orbit-core a commit must match: no commit is applied "
+               "until an image built with --build-arg ORBITD_VERSION=<release> runs.")
 TREE_PREFIX = "orbit-tree-"
 TREE_MARKER = ".orbit-tree-commit"
 
@@ -111,6 +123,7 @@ class CommitGate:
         self.scratch = Path(scratch) if scratch is not None else Path(tempfile.gettempdir())
         self._lock = threading.Lock()
         self._note_logged = False
+        self._unversioned_at: str | None = None
         self.good: str | None = None
         self.refusal: dict[str, Any] | None = None
         self.recent: list[dict[str, Any]] = []
@@ -119,11 +132,17 @@ class CommitGate:
     # ------------------------------------------------------------ whether it runs at all
 
     def disabled_reason(self) -> str | None:
-        if self.version == UNRELEASED:
-            return "this build has no version, so the commit gate is off (a development build)"
+        """Why this process has no gate at all, or None. Only the missing copy of
+        orbit-core turns the gate off; a missing version never does (`unversioned`)."""
         if not (self.core / checks.MANIFEST_REL).is_file():
             return f"this build carries no copy of orbit-core at {self.core}, so the commit gate is off"
         return None
+
+    @property
+    def unversioned(self) -> bool:
+        """True in a build that carries orbit-core and names no release: it refuses
+        every commit (fail closed), where it used to switch the gate off."""
+        return self.version == UNRELEASED
 
     # ------------------------------------------------------------ state file
 
@@ -172,6 +191,8 @@ class CommitGate:
             return GateState(enabled=True, undecided=True, good=self.good,
                              sentence="the instance checkout has no commit yet")
         with self._lock:
+            if self.unversioned:
+                return self._refuse_unversioned(repo, checkout, head)
             if head == self.good:
                 tree = self._tree(checkout, head)
                 if tree is None:
@@ -221,6 +242,20 @@ class CommitGate:
                       verdict="commit_refused", commit=head, check=bad.name, sentence=bad.sentence)
             self._raise_alert(self.refusal)
             return self._refused_state(head)
+
+    def _refuse_unversioned(self, repo: Any, checkout: Path, head: str) -> GateState:
+        """Refuse `head` because this build names no release. The verdict is about the
+        build, not the commit, so it is not written to the state file: the last good
+        commit stays what it was, and a build that names its release judges the commit
+        itself. Raised as the same alert as any refusal, on every evaluation."""
+        if self._unversioned_at is None:
+            self._unversioned_at = _now()
+            log.error("%s", UNVERSIONED)
+        self._pin_good(repo, checkout)
+        at = self._unversioned_at
+        self._raise_alert({"commit": head, "check": VERSION_CHECK, "sentence": UNVERSIONED, "at": at})
+        return GateState(enabled=True, head=head, good=self.good, refused=True,
+                         check=VERSION_CHECK, sentence=UNVERSIONED, at=at)
 
     def _refused_state(self, head: str) -> GateState:
         r = self.refusal or {}
