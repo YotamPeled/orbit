@@ -1,0 +1,48 @@
+# GENERATED into clusters/ by `make init` from instance/config.yaml.
+# Do not edit the copy under clusters/ (a re-run overwrites it), nor this staged source:
+# provisioning/ is vendored from orbit-core at the pin, and `make core-sync` replaces it.
+# Change the text in orbit-core and bump the pin.
+#
+# Rendered only while `ingress.mode: cloudflare-tunnel`, together with the connector
+# (config/cloudflared) and the Traefik values that trust it (apps/traefik.yaml). In that
+# mode Traefik believes the X-Forwarded-For header of any request arriving from the pod
+# network, because that is where the connector lives and the header is how the visitor's
+# address survives the tunnel. This policy is what makes that trust safe: the ONLY pods
+# that can open a connection to Traefik's websecure port are the connector's, so no
+# tenant workload can reach Traefik directly and name a visitor address of its own
+# choosing. The two are rendered together or not at all (scripts/instance-init.py).
+#
+# The `web` entrypoint (8000) is admitted from nowhere: nothing on the node publishes it
+# in this mode, and the edge speaks HTTPS to the connector. Prometheus keeps its scrape.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: traefik-ingress
+  namespace: traefik
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: traefik
+  policyTypes: [Ingress]
+  ingress:
+    # One element with both selectors: the connector's pods in the connector's namespace.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: cloudflared
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: cloudflared
+      ports:
+        - protocol: TCP
+          port: 8443
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus
+      ports:
+        - protocol: TCP
+          port: 9100

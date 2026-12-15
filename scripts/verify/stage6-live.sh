@@ -98,11 +98,18 @@ PY
 fi
 
 # 3. orbitd's own process reports the pinned release. Pinned to the node like every
-#    other door row, so DNS cannot answer for it.
+#    other door row, so DNS cannot answer for it. With ingress.mode: cloudflare-tunnel
+#    the node has no door, and the pin is a port-forward to this instance's own Traefik
+#    (scripts/lib-instance.sh); with no forward the request is not sent and the row is red.
 TAG="${PIN##*:}"
+HEALTHPIN=(--resolve "orbit.$ORBIT_DOMAIN:443:$ORBIT_NODE_IP")
+if [ "${ORBIT_INGRESS_MODE:-direct}" = cloudflare-tunnel ]; then
+  if orbit_ingress_forward; then HEALTHPIN=(--connect-to "orbit.$ORBIT_DOMAIN:443:127.0.0.1:$ORBIT_INGRESS_FORWARD_PORT")
+  else HEALTHPIN=(--connect-to "orbit.$ORBIT_DOMAIN:443:127.0.0.1:1"); fi
+fi
 case "$TAG" in
   v[0-9]*|main-[0-9a-f]*)
-    curl -sS --max-time 15 --resolve "orbit.$ORBIT_DOMAIN:443:$ORBIT_NODE_IP" \
+    curl -sS --max-time 15 "${HEALTHPIN[@]}" \
       "https://orbit.$ORBIT_DOMAIN/healthz" > "$TMP/healthz" 2>/dev/null
     VER=$(python3 - "$TMP/healthz" <<'PY'
 import json, sys

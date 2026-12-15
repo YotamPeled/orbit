@@ -129,6 +129,22 @@ nodes:
     # it as ORBIT_NODE_PROVIDER for the control-plane node.
     provider: hetzner
 
+# How the internet reaches Traefik. Absent (or `direct`): Traefik answers on the node's
+# own 80 and 443, as every release before v1.1.0 rendered it. `cloudflare-tunnel`: the
+# node has no public door at all. `make init` then renders three things, together or
+# not at all:
+#   * a cloudflared Deployment in its own namespace (`cloudflared`), which dials out to
+#     Cloudflare and reaches nothing in the cluster but DNS and Traefik's HTTPS port;
+#   * a NetworkPolicy on Traefik that admits only that Deployment (and Prometheus);
+#   * Traefik as a ClusterIP Service that takes X-Forwarded-* from the pod network.
+# Before applying: seal the tunnel's token as the Secret `cloudflared-tunnel-token`, key
+# `token`, in the namespace `cloudflared` (clusters/platform/secrets/cloudflared/), and
+# point each public hostname of the tunnel at https://traefik.traefik.svc.cluster.local:443.
+# A custom domain outside domains.dnsZones cannot get its certificate in this mode: its
+# HTTP-01 check needs port 80, which the tunnel does not carry. Any other value is refused.
+# ingress:
+#   mode: cloudflare-tunnel
+
 secrets:
   # sops is the only secret plane: every Secret comes from a SopsSecret the desk
   # applies (clusters/platform/secrets/<ns>/<name>.yaml). Anything else is refused
@@ -139,8 +155,9 @@ secrets:
 
 # Per-component egress allowlist (phase 9, CIDR half). A catalog component may declare
 # `egress: {cidrs: [postgres, s3, dns]}` and then reaches those addresses and nothing
-# else. `dns` (the cluster resolver) and `postgres` (this tenant's own database pods)
-# are built in; every other alias is declared here, as this org's own address ranges,
+# else. `dns` (the cluster resolver), `postgres` (this tenant's own database pods) and
+# `public-https` (TCP 443 to the internet, and to no private, link-local or reserved
+# range) are built in; every other alias is declared here, as this org's own address ranges,
 # because the core carries no org's addresses. An alias nobody declares is refused at
 # generation, never rendered empty. A target must be a CIDR, must not be 0.0.0.0/0
 # (that narrows nothing), and must not cover 169.254.0.0/16 (the node metadata
@@ -161,6 +178,12 @@ objectStorage:
   # `objectStorage.endpointHost` from this one spelling rather than have the file carry
   # two that can drift. Drop the whole objectStorage block for a bucket-less orbit.
   endpoint: https://fsn1.your-objectstorage.com
+  # Optional, for a store that needs them. `region`: the region requests are signed for
+  # (Loki, and the backup scripts); absent, it is the first label of the endpoint's host
+  # (`fsn1` above). `pathStyle`: how Loki addresses the bucket; absent or true, in the
+  # path (https://<endpoint>/<bucket>), false, as a host label (https://<bucket>.<endpoint>).
+  # region: eu-central-1
+  # pathStyle: false
   buckets:
     platform: example-orbit-platform   # Loki/Tempo/backups own this — never app data
     appData: example-orbit-apps        # folder per service per environment

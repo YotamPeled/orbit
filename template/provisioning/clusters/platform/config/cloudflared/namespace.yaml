@@ -1,0 +1,16 @@
+# GENERATED into clusters/ by `make init` from instance/config.yaml.
+# Do not edit the copy under clusters/ (a re-run overwrites it), nor this staged source:
+# provisioning/ is vendored from orbit-core at the pin, and `make core-sync` replaces it.
+# Change the text in orbit-core and bump the pin.
+#
+# Rendered only while `ingress.mode: cloudflare-tunnel` (instance/config.yaml): the
+# namespace of the tunnel connector. Restricted pod security is enforced, so the
+# connector's hardened securityContext is a requirement of admission, not a convention.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: cloudflared
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted

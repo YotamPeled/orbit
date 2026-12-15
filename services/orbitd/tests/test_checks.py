@@ -272,6 +272,83 @@ def test_scaffold_a_config_make_init_refuses_is_refused_with_its_sentence(instan
     assert said.startswith("`make init` refuses this commit:") and "no-such-feature" in said
 
 
+TUNNEL_FILES = ("cloudflared/namespace.yaml", "cloudflared/deployment.yaml", "cloudflared/netpol.yaml", "traefik/netpol.yaml")
+
+
+def set_ingress(instance: Path, ingress) -> None:
+    path = instance / "instance" / "config.yaml"
+    config = yaml.safe_load(path.read_text())
+    config.pop("ingress", None)
+    if ingress is not None:
+        config["ingress"] = ingress
+    path.write_text(yaml.safe_dump(config, sort_keys=False))
+
+
+def test_scaffold_a_tunnel_manifest_in_a_direct_instance_is_refused(instance):
+    """ingress.mode is direct here (no `ingress` block). Each of the tunnel's four files,
+    copied in by hand from the staged tree, is a file `make init` removes: a tunnel is
+    turned on in the config, never by adding its manifests."""
+    config = instance / "clusters" / "platform" / "config"
+    assert not (config / "cloudflared").exists() and not (config / "traefik").exists()
+    for rel in TUNNEL_FILES:
+        added = config / rel
+        added.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(instance / "provisioning" / "clusters" / "platform" / "config" / rel, added)
+        said = refusal(instance, "scaffold")
+        assert f"clusters/platform/config/{rel} is in the commit and `make init` removes it" in said
+        shutil.rmtree(added.parent)
+    assert verdict(instance, only=["scaffold"]).ok
+    # ...and Traefik as a ClusterIP Service without the rest of the switch
+    edit(instance / "clusters" / "platform" / "apps" / "traefik.yaml", "type: LoadBalancer", "type: ClusterIP")
+    assert "clusters/platform/apps/traefik.yaml is not what `make init` renders" in refusal(instance, "scaffold")
+
+
+def test_scaffold_the_tunnel_is_all_of_it_or_none_of_it(instance):
+    """The config says cloudflare-tunnel. Until `make init` ran, the commit is refused;
+    after it, the tree holds the four files and Traefik's ClusterIP values, and taking any
+    one of them out, or changing or adding one by hand, is refused."""
+    set_ingress(instance, {"mode": "cloudflare-tunnel"})
+    said = refusal(instance, "scaffold")
+    assert "`make init`" in said and "clusters/platform/" in said
+    run(instance, sys.executable, "scripts/instance-init.py")
+    for junk in instance.rglob("__pycache__"):
+        shutil.rmtree(junk, ignore_errors=True)
+    assert verdict(instance, only=["scaffold"]).ok
+    config = instance / "clusters" / "platform" / "config"
+    traefik = (instance / "clusters" / "platform" / "apps" / "traefik.yaml").read_text()
+    assert "type: ClusterIP" in traefik and "type: LoadBalancer" not in traefik and '"10.42.0.0/16"' in traefik
+    for rel in TUNNEL_FILES:
+        kept = (config / rel).read_text()
+        (config / rel).unlink()
+        assert f"clusters/platform/config/{rel} is missing" in refusal(instance, "scaffold")
+        (config / rel).write_text(kept)
+    edit(config / "cloudflared" / "netpol.yaml", "ingress: []", "ingress: [{}]")
+    assert "clusters/platform/config/cloudflared/netpol.yaml is not what `make init` renders" in refusal(instance, "scaffold")
+    edit(config / "cloudflared" / "netpol.yaml", "ingress: [{}]", "ingress: []")
+    edit(config / "traefik" / "netpol.yaml", "port: 8443", "port: 8000")
+    assert "clusters/platform/config/traefik/netpol.yaml is not what `make init` renders" in refusal(instance, "scaffold")
+    edit(config / "traefik" / "netpol.yaml", "port: 8000", "port: 8443")
+    edit(instance / "clusters" / "platform" / "apps" / "traefik.yaml", '"10.42.0.0/16"', '"0.0.0.0/0"')
+    assert "clusters/platform/apps/traefik.yaml is not what `make init` renders" in refusal(instance, "scaffold")
+    edit(instance / "clusters" / "platform" / "apps" / "traefik.yaml", '"0.0.0.0/0"', '"10.42.0.0/16"')
+    extra = config / "cloudflared" / "second-tunnel.yaml"
+    extra.write_text(yaml.safe_dump({"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "x", "namespace": "cloudflared"}}))
+    assert "clusters/platform/config/cloudflared/second-tunnel.yaml is not a file `make init` renders" in refusal(instance, "scaffold")
+    extra.unlink()
+    assert verdict(instance, only=["scaffold"]).ok
+    # back to direct in the config alone: the four files are now ones `make init` removes
+    set_ingress(instance, None)
+    said = refusal(instance, "scaffold")
+    assert "`make init`" in said and "clusters/platform/" in said
+
+
+def test_scaffold_an_ingress_mode_that_is_not_one_is_refused_with_make_inits_sentence(instance):
+    for ingress in ({"mode": "tunnel"}, {"mode": "cloudflare-tunnel", "trustedIPs": ["0.0.0.0/0"]}, "cloudflare-tunnel"):
+        set_ingress(instance, ingress)
+        said = refusal(instance, "scaffold")
+        assert said.startswith("`make init` refuses this commit:") and "ingress" in said and "NOTHING was written" in said
+
+
 # ---------------------------------------------------------------- catalog, generated
 
 def test_catalog_one_the_generator_refuses_is_refused_with_its_sentence(instance):

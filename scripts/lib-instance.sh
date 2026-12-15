@@ -46,6 +46,7 @@ OWNER = re.compile(r"[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?")
 REPO = re.compile(r"(git@github\.com:|https://github\.com/)[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?/[A-Za-z0-9._-]{1,100}")
 REGISTRY = re.compile(r"ghcr\.io/[a-z0-9]([a-z0-9-]{0,37}[a-z0-9])?")
 PROVIDER = re.compile(r"hetzner|owned")
+INGRESS = re.compile(r"direct|cloudflare-tunnel")
 def refuse(why):
     print(f"echo {shlex.quote('instance/config.yaml: ' + why)} >&2; return 2 2>/dev/null || exit 2")
     sys.exit(0)
@@ -95,7 +96,8 @@ SHAPE_NAME = {DNS: "a DNS name", LABEL: "a lowercase label (letters, digits, das
               OWNER: "a GitHub owner name (letters, digits, dashes)",
               REPO: "a GitHub repository URL (git@github.com:owner/repo.git or https://github.com/owner/repo.git)",
               REGISTRY: "of the form ghcr.io/<owner>",
-              PROVIDER: "hetzner or owned"}
+              PROVIDER: "hetzner or owned",
+              INGRESS: "direct or cloudflare-tunnel"}
 try:
     export("ORBIT_INSTANCE_NAME", field("instance", "name"), LABEL, "instance.name")
     export("ORBIT_DOMAIN", field("domains", "primary"), DNS, "domains.primary")
@@ -134,6 +136,13 @@ try:
         if _raw_provider is None:
             _raw_provider = "hetzner"
         export("ORBIT_NODE_PROVIDER", _raw_provider, PROVIDER, "the control-plane node's provider")
+    # How the internet reaches Traefik (scripts/instance-init.py, ingress_mode): absent
+    # means direct. A stage that pins a request to this instance's ingress asks this, so
+    # it is held to the same two words here and anything else is refused by field.
+    ingress = c.get("ingress", {"mode": "direct"})
+    if not isinstance(ingress, dict) or set(ingress) - {"mode"}:
+        refuse("ingress is not a map with the one key `mode`")
+    export("ORBIT_INGRESS_MODE", ingress.get("mode", "direct"), INGRESS, "ingress.mode")
 except SystemExit:
     raise
 except Exception as exc:                 # noqa: BLE001 — a crash is a refusal, never a traceback
@@ -143,6 +152,45 @@ PY
 )" || { echo "instance/config.yaml: the loader did not run to completion" >&2; return 2 2>/dev/null || exit 2; }
 eval "$_ORBIT_LOADED" || return 2 2>/dev/null || exit 2
 unset _ORBIT_LOADED
+
+# Pinning a request to THIS instance's ingress while `ingress.mode: cloudflare-tunnel`.
+#
+# A stage pins some requests to the instance's own Traefik instead of following DNS: the
+# ones that carry a password, and the ones that ask what this instance itself serves. In
+# direct mode the pin is the node's address (curl --resolve <host>:443:<node ip>). In
+# tunnel mode the node has no door and Traefik admits no pod but the tunnel connector, so
+# the pin is a port-forward into the Traefik pod, which the API server opens inside the
+# pod's own network namespace: it reaches Traefik's websecure port whatever the
+# NetworkPolicy says, and reaches nothing else. The Host header and the TLS name check are
+# unchanged (curl --connect-to <host>:443:127.0.0.1:<port>), so the certificate Traefik
+# serves must still verify for the name.
+#
+# orbit_ingress_forward  -> 0 with ORBIT_INGRESS_FORWARD_PORT set, the local port of a
+#                           forward to Traefik's websecure port; 1 when none could be
+#                           opened (the caller then does NOT send its request).
+# One forward per stage, opened on first use. It ends with the stage: a watcher beside it
+# stops it when the stage's shell is gone, so no stage has to remember to, and a stage's
+# own EXIT trap is left alone.
+ORBIT_INGRESS_FORWARD_PORT=""
+orbit_ingress_forward(){
+  [ -n "$ORBIT_INGRESS_FORWARD_PORT" ] && return 0
+  local log port="" i
+  log=$(mktemp) || return 1
+  ( kubectl -n traefik port-forward --address 127.0.0.1 deploy/traefik :8443 > "$log" 2>/dev/null </dev/null &
+    pf=$!
+    while kill -0 "$$" 2>/dev/null && kill -0 "$pf" 2>/dev/null; do sleep 1; done
+    kill "$pf" 2>/dev/null; rm -f "$log" ) >/dev/null 2>&1 &
+  # kubectl prints `Forwarding from 127.0.0.1:<port> -> 8443` once the port is open; the
+  # port is read as digits and nothing else of that output is used.
+  for i in $(seq 1 30); do
+    port=$(sed -n 's/^Forwarding from 127\.0\.0\.1:\([0-9]\{1,5\}\) -> 8443$/\1/p' "$log" 2>/dev/null | head -1)
+    [ -n "$port" ] && break
+    [ -e "$log" ] || break
+    sleep 0.5
+  done
+  [ -n "$port" ] || return 1
+  ORBIT_INGRESS_FORWARD_PORT=$port
+}
 
 # Workstation-side credential pointers (never in the cluster, never in this repo's
 # config — paths only, per the standing custody rule).

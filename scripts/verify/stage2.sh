@@ -226,8 +226,17 @@ check "wildcard Certificate ready" \
 # No Secret is read anywhere in this section.
 # The SAN list is the server's text: a private file (never a shell variable a traced
 # shell prints); only the three EXPECTED names are looked up in it, nothing is read out.
+# Where Traefik's TLS port is asked: the node's 443, or (ingress.mode: cloudflare-tunnel,
+# where nothing on the node listens and the edge terminates the public TLS) a port-forward
+# to this instance's own Traefik (scripts/lib-instance.sh). Either way the certificate
+# below is the one TRAEFIK serves, which is what these rows are about.
+TLSAT="$IP:443"
+if [ "${ORBIT_INGRESS_MODE:-direct}" = cloudflare-tunnel ]; then
+  if orbit_ingress_forward; then TLSAT="127.0.0.1:$ORBIT_INGRESS_FORWARD_PORT"
+  else TLSAT="127.0.0.1:1"; bad "no port-forward to this instance's Traefik could be opened (ingress.mode: cloudflare-tunnel) — the certificate rows below are UNCHECKED, not clean"; fi
+fi
 SANF=$(mktemp)
-{ printf ','; echo | timeout 15 openssl s_client -connect "$IP:443" -servername "probe.$ORBIT_DOMAIN" 2>/dev/null \
+{ printf ','; echo | timeout 15 openssl s_client -connect "$TLSAT" -servername "probe.$ORBIT_DOMAIN" 2>/dev/null \
   | openssl x509 -noout -ext subjectAltName 2>/dev/null | grep -o 'DNS:[^,[:space:]]*' 2>/dev/null | tr '\n' ','; } > "$SANF"
 for d in "$ORBIT_DOMAIN" "*.$ORBIT_DOMAIN" "*.$ORBIT_DEV_DOMAIN"; do
   # Comma-boundary match, not substring: "*.example.com" must not satisfy the
@@ -248,7 +257,7 @@ echo "== edge =="
 # whose issuer line merely says Let's Encrypt (any self-signed cert can say so); the
 # chain verdict is openssl's own `Verify return code` line, read from the private file.
 LEAFF=$(mktemp); CHAINF=$(mktemp)
-echo | timeout 15 openssl s_client -connect "$IP:443" -servername "probe.$ORBIT_DOMAIN" -verify_hostname "probe.$ORBIT_DOMAIN" > "$CHAINF" 2>/dev/null
+echo | timeout 15 openssl s_client -connect "${TLSAT:-$IP:443}" -servername "probe.$ORBIT_DOMAIN" -verify_hostname "probe.$ORBIT_DOMAIN" > "$CHAINF" 2>/dev/null
 openssl x509 -noout -issuer < "$CHAINF" > "$LEAFF" 2>/dev/null
 if grep -q "Let's Encrypt" "$LEAFF" && grep -q '^Verify return code: 0 (ok)$' "$CHAINF"; then
   ok "unrouted host served a real LE cert that VERIFIES for its name (TLSStore default works)"
@@ -270,6 +279,13 @@ check "traefik pod running" '[ "$TRN" != unreadable ] && [ "$TRN" -gt 0 ]'
 # The response headers are the edge's text (a Set-Cookie among them is a session
 # credential): they land in a private file, never in a shell variable a traced shell
 # would print, and a python reader hands the shell ONE validated fact.
+# ingress.mode: cloudflare-tunnel has no plain-http door to ask: nothing on the node
+# listens on 80, Traefik's `web` entrypoint is admitted from nowhere
+# (clusters/platform/config/traefik/netpol.yaml), and whether http is redirected is the
+# edge's setting, not this platform's. The row is named and not counted, never passed.
+if [ "${ORBIT_INGRESS_MODE:-direct}" = cloudflare-tunnel ]; then
+  echo "  n/a   http redirects to https (ingress.mode: cloudflare-tunnel — the node has no http door; the edge owns the redirect)"
+else
 RHDR=$(mktemp)
 # a total deadline: a node that accepts the connection and never finishes the response
 # would otherwise hold this row (and the stage) open for good (round 24)
@@ -292,6 +308,7 @@ if [ "$REDIRV" = PERMANENT-SAME-HOST ]; then
   ok "http permanently redirects to https on the same host"
 else
   bad "http did not permanently redirect to https on the same host (status $REDIRV; the Location is not repeated)"
+fi
 fi
 check "6443 still closed from the internet" '! timeout 5 bash -c '"'"'cat < /dev/null > "/dev/tcp/$ORBIT_NODE_IP/6443"'"'"''
 

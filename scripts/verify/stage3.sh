@@ -3636,13 +3636,23 @@ for h in $PROTHOSTS; do
     # operator input that DNS may point anywhere, and the two unauthenticated probes
     # above have already proven the public path; the one request that carries the
     # shared password goes to the node this instance declares, or nowhere.
-    if [ -z "${ORBIT_CONTROL_PLANE_IP:-}" ]; then
-      bad "$h: the authenticated probe was NOT sent — no control-plane IP is declared to pin it to (instance/config.yaml nodes)"
-    else
-      # --noproxy '*': a proxy from the environment (SOCKS5h above all) would resolve and
-      # dial the name itself and the pin would bind nothing
-      C_OK=$(curluser "$ORBIT_CONFIG_DIR/dev-basic-auth-password" orbit | curl -q -s -o /dev/null -w '%{http_code}' --max-time 15 -K - --noproxy '*' --resolve "$host:443:$ORBIT_CONTROL_PLANE_IP" "$url")
+    if [ "${ORBIT_INGRESS_MODE:-direct}" != cloudflare-tunnel ]; then
+      if [ -z "${ORBIT_CONTROL_PLANE_IP:-}" ]; then
+        bad "$h: the authenticated probe was NOT sent — no control-plane IP is declared to pin it to (instance/config.yaml nodes)"
+      else
+        # --noproxy '*': a proxy from the environment (SOCKS5h above all) would resolve and
+        # dial the name itself and the pin would bind nothing
+        C_OK=$(curluser "$ORBIT_CONFIG_DIR/dev-basic-auth-password" orbit | curl -q -s -o /dev/null -w '%{http_code}' --max-time 15 -K - --noproxy '*' --resolve "$host:443:$ORBIT_CONTROL_PLANE_IP" "$url")
+        [ "$C_OK" = "200" ] && ok "$h with correct credentials -> 200 (pinned to this instance's ingress)" || bad "$h with correct credentials -> $C_OK (pinned to this instance's ingress)"
+      fi
+    # ingress.mode: cloudflare-tunnel — the node has no door, so the pin is a
+    # port-forward to this instance's own Traefik (scripts/lib-instance.sh); the Host
+    # header and the TLS name check are the same, and without the pin nothing is sent.
+    elif orbit_ingress_forward; then
+      C_OK=$(curluser "$ORBIT_CONFIG_DIR/dev-basic-auth-password" orbit | curl -q -s -o /dev/null -w '%{http_code}' --max-time 15 -K - --noproxy '*' --connect-to "$host:443:127.0.0.1:$ORBIT_INGRESS_FORWARD_PORT" "$url")
       [ "$C_OK" = "200" ] && ok "$h with correct credentials -> 200 (pinned to this instance's ingress)" || bad "$h with correct credentials -> $C_OK (pinned to this instance's ingress)"
+    else
+      bad "$h: the authenticated probe was NOT sent — no port-forward to this instance's Traefik could be opened to pin it to (ingress.mode: cloudflare-tunnel)"
     fi
   fi
 done

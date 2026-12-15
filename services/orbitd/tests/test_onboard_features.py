@@ -90,6 +90,10 @@ def test_a_form_with_no_features_no_bucket_and_no_telegram_onboards_core_alone(t
     for rel in REGISTRY["core"]["paths"]:
         if rel == "platform/config/orbit-intake":
             continue                # the agent plane's door: rendered only once it is wired (intakeIngress)
+        if rel in ("platform/config/cloudflared", "platform/config/traefik"):
+            # the tunnel's files: rendered only while `ingress.mode: cloudflare-tunnel`, which no form sets
+            assert not rendered(dest, rel).exists(), f"{rel} is rendered although ingress.mode is direct"
+            continue
         assert rendered(dest, rel).exists(), f"core's {rel} is missing"
     stack = rendered(dest, "platform/apps/kube-prometheus-stack.yaml").read_text()
     assert "telegram_configs" not in stack and "enabled: false" in stack

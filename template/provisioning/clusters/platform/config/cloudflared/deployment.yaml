@@ -1,0 +1,85 @@
+# GENERATED into clusters/ by `make init` from instance/config.yaml.
+# Do not edit the copy under clusters/ (a re-run overwrites it), nor this staged source:
+# provisioning/ is vendored from orbit-core at the pin, and `make core-sync` replaces it.
+# Change the text in orbit-core and bump the pin.
+#
+# Rendered only while `ingress.mode: cloudflare-tunnel`: the Cloudflare Tunnel connector.
+# It dials OUT to the Cloudflare edge and hands each request the edge sends back to
+# Traefik's websecure port over the pod network, so a node with no public address (or
+# none it wants to open) still serves its hostnames. Which hostname goes to which origin
+# is the tunnel's own configuration, held at Cloudflare: point every hostname at
+# https://traefik.traefik.svc.cluster.local:443 with the hostname as the origin server
+# name, and Traefik routes it like any other request.
+#
+# The one credential is the tunnel token, the sealed Secret cloudflared/cloudflared-tunnel-token
+# (key `token`): clusters/platform/secrets/cloudflared/cloudflared-tunnel-token.yaml, a
+# SopsSecret like every other. Without it the pod waits in CreateContainerConfigError and
+# nothing is served, which is the fail-closed outcome.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cloudflared
+  namespace: cloudflared
+  labels:
+    app.kubernetes.io/name: cloudflared
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: cloudflared
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: cloudflared
+    spec:
+      # It never talks to the Kubernetes API, so it carries no token for it.
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: cloudflared
+          # Pinned, and published for linux/amd64 and linux/arm64 under this one tag.
+          image: cloudflare/cloudflared:2026.11.2
+          args:
+            - tunnel
+            - --no-autoupdate
+            - --metrics
+            - 0.0.0.0:2000
+            - run
+          env:
+            - name: TUNNEL_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: cloudflared-tunnel-token
+                  key: token
+          ports:
+            - name: metrics
+              containerPort: 2000
+          livenessProbe:
+            httpGet:
+              path: /ready
+              port: 2000
+            initialDelaySeconds: 15
+            periodSeconds: 15
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: 2000
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 25m
+              memory: 64Mi
+            limits:
+              memory: 192Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]

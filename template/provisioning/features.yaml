@@ -53,11 +53,16 @@ features:
       - platform/apps/sops-secrets-operator.yaml
       - platform/apps/traefik.yaml
       - platform/config/cert-manager
+      # the tunnel connector and Traefik's policy (below) are core's files, and rendered
+      # only while `ingress.mode: cloudflare-tunnel` (scripts/instance-init.py): a mode
+      # of the ingress, not a feature, so no reading of `features:` can turn it on
+      - platform/config/cloudflared
       - platform/config/gateway-api
       - platform/config/monitoring
       - platform/config/orbit-intake
       - platform/config/orbitd
       - platform/config/priorityclasses.yaml
+      - platform/config/traefik
       - platform/crds/traefik
       - platform/monitoring/rules.yaml
       - platform/monitoring/scrape-collectors.yaml

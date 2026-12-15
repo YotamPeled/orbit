@@ -1,0 +1,65 @@
+# GENERATED into clusters/ by `make init` from instance/config.yaml.
+# Do not edit the copy under clusters/ (a re-run overwrites it), nor this staged source:
+# provisioning/ is vendored from orbit-core at the pin, and `make core-sync` replaces it.
+# Change the text in orbit-core and bump the pin.
+#
+# Rendered only while `ingress.mode: cloudflare-tunnel`. The connector holds the tunnel
+# token and stands between the internet and Traefik, so it reaches exactly three things
+# and is reached by nothing (the kubelet's probes are not subject to NetworkPolicy):
+#   * the cluster resolver;
+#   * Traefik's websecure port, and no other pod or port in the cluster;
+#   * the Cloudflare edge: the tunnel protocol on 7844 (QUIC, with HTTP/2 over TCP as its
+#     fallback) and HTTPS on 443, on public addresses only. The private, link-local
+#     (the node's metadata service), carrier-grade NAT, loopback, multicast and reserved
+#     ranges are cut out, so a compromised connector cannot turn inward to the node's
+#     own network.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: cloudflared-isolation
+  namespace: cloudflared
+spec:
+  # every pod in the namespace: one without the Deployment's label is held to this too
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # One element with both selectors: Traefik's pods in Traefik's namespace, nothing else.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: traefik
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: traefik
+      ports:
+        - protocol: TCP
+          port: 8443
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 100.64.0.0/10
+              - 127.0.0.0/8
+              - 169.254.0.0/16
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 224.0.0.0/4
+              - 240.0.0.0/4
+      ports:
+        - protocol: UDP
+          port: 7844
+        - protocol: TCP
+          port: 7844
+        - protocol: TCP
+          port: 443

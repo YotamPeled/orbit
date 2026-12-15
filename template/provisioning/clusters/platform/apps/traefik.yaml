@@ -53,7 +53,7 @@ spec:
     targetRevision: 37.1.1
     helm:
       # The chart's crds/ dir bundles OLDER Gateway API CRDs and Argo renders chart CRDs
-      # unconditionally — left alone, a traefik sync DOWNGRADES the v1.6 bundle vendored
+      # unconditionally — left alone, a traefik sync DOWNGRADES the v1.7 bundle vendored
       # in config/gateway-api/ that the MCP plane runs on (caught as a live OutOfSync
       # fight). Consequence to own: traefik's OWN CRD upgrades become deliberate platform
       # changes, exactly like that vendored bundle.
@@ -84,12 +84,20 @@ spec:
             value: traefik
         service:
           enabled: true
+          # orbit:ingress direct
           type: LoadBalancer
           # Without this, klipper SNATs every request and Traefik sees 10.42.0.1 as the
           # client — access logs, X-Forwarded-For, rate limits and any future IP
           # allowlist all go blind. Matters most for any latency-critical tenant.
           spec:
             externalTrafficPolicy: Local
+          # orbit:end-ingress
+          # orbit:ingress cloudflare-tunnel
+          # `ingress.mode: cloudflare-tunnel`: nothing on the node listens. The tunnel
+          # connector (config/cloudflared) reaches this Service over the pod network, and
+          # config/traefik/netpol.yaml admits no other pod to the websecure port.
+          type: ClusterIP
+          # orbit:end-ingress
         ports:
           web:
             redirections:
@@ -99,6 +107,16 @@ spec:
                 permanent: true
           websecure:
             http3: {enabled: false}
+            # orbit:ingress cloudflare-tunnel
+            # The connector is a pod, so every request arrives from the pod network
+            # (k3s: 10.42.0.0/16) carrying the visitor's address in X-Forwarded-For.
+            # Trusting that header from that range is what keeps the visitor's address;
+            # it is safe ONLY because config/traefik/netpol.yaml lets nothing but the
+            # connector open a connection here. The two are rendered together or not
+            # at all (scripts/instance-init.py, INGRESS_TUNNEL).
+            forwardedHeaders:
+              trustedIPs: ["10.42.0.0/16"]
+            # orbit:end-ingress
         # Without a default certificate, any hostname without its own Ingress is served
         # Traefik's self-signed cert. Both live domains carry a one-year HSTS pin, so a
         # self-signed response is a hard browser failure with no click-through — this
@@ -113,7 +131,24 @@ spec:
           kubernetesIngress: {enabled: true, publishedService: {enabled: true}}
         logs:
           general: {level: INFO}
-          access: {enabled: true}
+          # An access log line says that a request happened, never what it carried. A
+          # request's path and query string are where a one-time link, an OAuth code or a
+          # reset token rides, and logs are kept and searched: so the two fields that hold
+          # the URI are dropped, and no request or response header is logged at all
+          # (`defaultmode: drop`, said out loud so a later `names:` entry reads as the
+          # exception it is). The router, service, status, duration and client address
+          # stay. JSON, because fields are dropped by name.
+          access:
+            enabled: true
+            format: json
+            fields:
+              general:
+                defaultmode: keep
+                names:
+                  RequestPath: drop
+                  RequestLine: drop
+              headers:
+                defaultmode: drop
         metrics:
           prometheus: {enabled: true}
         resources:

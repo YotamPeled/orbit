@@ -226,6 +226,12 @@ curluser(){ python3 -c 'import sys;v=open(sys.argv[1]).read().replace("\n","").r
 # it elsewhere. Without the pin the request is not sent at all.
 GRAFPIN=()
 [ -n "${ORBIT_CONTROL_PLANE_IP:-}" ] && GRAFPIN=(--noproxy '*' --resolve "grafana.$ORBIT_DOMAIN:443:$ORBIT_CONTROL_PLANE_IP")
+# ingress.mode: cloudflare-tunnel — the node has no door, so the pin is a port-forward to
+# this instance's own Traefik (scripts/lib-instance.sh). No forward, no pin: nothing is sent.
+if [ "${ORBIT_INGRESS_MODE:-direct}" = cloudflare-tunnel ]; then
+  GRAFPIN=()
+  orbit_ingress_forward && GRAFPIN=(--noproxy '*' --connect-to "grafana.$ORBIT_DOMAIN:443:127.0.0.1:$ORBIT_INGRESS_FORWARD_PORT")
+fi
 grafpinned(){ [ "${#GRAFPIN[@]}" -gt 0 ] || { echo "grafana: no control-plane address to pin the authenticated request to — not sent" >&2; return 1; }; }
 grafauth(){ curluser "$GRAFPW_FILE" admin; }
 # curlq writes a NON-secret value (a query) as curl's quoted config syntax wants it.

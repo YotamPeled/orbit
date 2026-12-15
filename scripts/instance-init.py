@@ -28,7 +28,7 @@ and the gates below), and a change to the staged text goes to orbit-core and a p
 core-sync refuses to overwrite a vendored path with uncommitted changes, so a stray edit
 is refused, not lost.
 
-Two gates decide whether a staged file is rendered at
+Three gates decide whether a staged file is rendered at
 all, and each one REMOVES the destination when it is closed, so the tree can never carry a
 stale artifact whose config was taken away:
 
@@ -36,6 +36,9 @@ stale artifact whose config was taken away:
   * intakeIngress: wired — the intake's PUBLIC webhook door. Absent is fail-closed: the
     generator renders a github trigger's ROUTE and never the DOOR, and this is what makes
     the flag's attestation true rather than merely claimed.
+  * ingress.mode: cloudflare-tunnel — the tunnel connector, the policy that admits only
+    it to Traefik, and the Traefik values that trust what it forwards. One switch for all
+    three (INGRESS_TUNNEL below); absent or `direct`, none of them is rendered.
 
 The secret plane is sops and only sops: every Secret comes from a SopsSecret the desk
 applies (clusters/platform/secrets/<ns>/<name>.yaml), so init renders no store, no
@@ -89,6 +92,40 @@ GATES = {path: name for name, spec in FEATURES.items() if not spec["always"]
          for path in spec["paths"]}
 # The intake's public webhook door (AGENT-PLANE.md, "the `github` gate").
 GATES["platform/config/orbit-intake"] = "intake"
+
+# ---------------------------------------------------------------------------------------
+# ingress.mode — how the internet reaches Traefik. `direct` (the default, and what absent
+# means): a LoadBalancer Service binds 80/443 on the node. `cloudflare-tunnel`: nothing
+# on the node listens; an in-cluster connector dials out to the Cloudflare edge and hands
+# each request to Traefik over the pod network, for a node with no public address.
+#
+# The tunnel is THREE pieces that are only safe together, so one switch renders all of
+# them and nothing renders one alone:
+#   1. the connector (platform/config/cloudflared);
+#   2. the NetworkPolicy that admits ONLY the connector to Traefik's websecure port
+#      (platform/config/traefik);
+#   3. Traefik trusting the forwarded-for header from the pod network, and its Service
+#      turned ClusterIP (the `# orbit:ingress cloudflare-tunnel` blocks of
+#      platform/apps/traefik.yaml).
+# Piece 3 without piece 2 lets any pod in the cluster forge a visitor's address, which
+# is why this is a mode of the scaffolder and not three settings. It is deliberately NOT
+# a feature in provisioning/features.yaml: an instance with no `features:` block turns
+# on every feature whose requirements are met, and an ingress path must never be turned
+# on by an upgrade.
+INGRESS_DIRECT = "direct"
+INGRESS_TUNNEL = "cloudflare-tunnel"
+INGRESS_MODES = (INGRESS_DIRECT, INGRESS_TUNNEL)
+GATES["platform/config/cloudflared"] = INGRESS_TUNNEL
+GATES["platform/config/traefik"] = INGRESS_TUNNEL
+# A block of a staged file one ingress mode owns:
+#   # orbit:ingress cloudflare-tunnel
+#   ...lines rendered only in that mode...
+#   # orbit:end-ingress
+# Not a `# orbit:feature` block, for the reason above: every reader of the registry cuts
+# feature blocks with every feature on, and a mode is exactly one of its values.
+INGRESS_MARK = re.compile(r"^[ \t]*# orbit:(?:end-)?ingress\b")
+INGRESS_OPEN = re.compile(r"^[ \t]*# orbit:ingress ([a-z][a-z-]*)[ \t]*\r?$")
+INGRESS_CLOSE = re.compile(r"^[ \t]*# orbit:end-ingress[ \t]*\r?$")
 
 # Destinations a deleted component used to render, relative to clusters/. Phase 8
 # retired agentgateway, the status page and orbit-hooks; an instance that rendered
@@ -327,6 +364,7 @@ def load_tokens() -> dict:
     endpoint = (c.get("objectStorage") or {}).get("endpoint")
     if endpoint is not None:
         refuse_unless_endpoint_url(endpoint)
+    refuse_unless_storage_options(c.get("objectStorage"))
     iname = (c.get("instance") or {}).get("name")
     if not isinstance(iname, str) or not LABEL_NAME.fullmatch(iname):
         sys.exit("instance.name is not a lowercase label (letters, digits, dashes)")
@@ -399,9 +437,16 @@ def load_tokens() -> dict:
             urllib.parse.urlsplit((c.get("objectStorage") or {}).get("endpoint", "")).netloc,
         "instance.mcpHost": "mcp." + c["domains"]["primary"],
         # Loki's s3 block wants the REGION as well as the endpoint. It is the first label
-        # of the S3 host, so it is derived here rather than asked for twice.
+        # of the S3 host, so it is derived here rather than asked for twice — unless the
+        # instance names one (objectStorage.region: a store whose host does not start with
+        # its region).
         "objectStorage.region":
-            (urllib.parse.urlsplit((c.get("objectStorage") or {}).get("endpoint", "")).hostname or "").split(".")[0],
+            (c.get("objectStorage") or {}).get("region")
+            or (urllib.parse.urlsplit((c.get("objectStorage") or {}).get("endpoint", "")).hostname or "").split(".")[0],
+        # How Loki addresses the bucket: in the path (true, the default: what every
+        # release rendered) or as a host label (objectStorage.pathStyle: false).
+        "objectStorage.pathStyle":
+            "false" if (c.get("objectStorage") or {}).get("pathStyle") is False else "true",
         # The CORE repo's owner. Core's own images (orbitd, agent-runtime, intake)
         # are published under it, and it is an org-shaped string, so it lives in the
         # instance file for the same reason agentRuntime.image does.
@@ -551,6 +596,56 @@ def catalog_project_env_pairs() -> set[str]:
     return known
 
 
+def ingress_mode(c: dict) -> str:
+    """ingress.mode, validated: `direct` or `cloudflare-tunnel`, absent means direct.
+
+    Refused rather than defaulted: a typo read as `direct` would bind 80/443 on a node
+    the org meant to keep closed, and one read as the tunnel would take the node's door
+    away. The value is not repeated (it is whatever a hand typed)."""
+    raw = c.get("ingress", _ABSENT)
+    if raw is _ABSENT:
+        return INGRESS_DIRECT
+    if not isinstance(raw, dict) or set(raw) - {"mode"}:
+        sys.exit("ingress must be a map with the one key `mode` — NOTHING was written. "
+                 "See instance/config.yaml.example.")
+    mode = raw.get("mode", INGRESS_DIRECT)
+    if not isinstance(mode, str) or mode not in INGRESS_MODES:
+        sys.exit("ingress.mode is not accepted — NOTHING was written. The values are 'direct' "
+                 "(the default) and 'cloudflare-tunnel'. See instance/config.yaml.example.")
+    return mode
+
+
+def apply_ingress_blocks(text: str, mode: str, where: str = "a staged file") -> str:
+    """`text` without its `# orbit:ingress` marker lines, and without the lines of every
+    block that belongs to another ingress mode. Blocks do not nest. A marker that cannot
+    be read (an unknown mode, a block never closed) refuses the run: left in place it
+    would be a comment, and BOTH modes' lines would render."""
+    out, current = [], None
+    for number, line in enumerate(text.splitlines(keepends=True), 1):
+        bare = line.rstrip("\n")
+        if not INGRESS_MARK.match(bare):
+            if current is None or current == mode:
+                out.append(line)
+            continue
+        opened = INGRESS_OPEN.match(bare)
+        if opened:
+            if current is not None:
+                sys.exit(f"{where}:{number}: `orbit:ingress` opens a block inside another one")
+            if opened.group(1) not in INGRESS_MODES:
+                sys.exit(f"{where}:{number}: `orbit:ingress` names no ingress mode "
+                         f"(the modes are: {', '.join(INGRESS_MODES)})")
+            current = opened.group(1)
+        elif INGRESS_CLOSE.match(bare):
+            if current is None:
+                sys.exit(f"{where}:{number}: `orbit:end-ingress` closes a block that is not open")
+            current = None
+        else:
+            sys.exit(f"{where}:{number}: an `orbit:ingress` marker that cannot be read")
+    if current is not None:
+        sys.exit(f"{where}: an `orbit:ingress {current}` block is never closed")
+    return "".join(out)
+
+
 def gates(c: dict) -> dict:
     """Evaluate every gate once, and refuse a configuration that cannot mean anything."""
     if FEATURES_ERROR:
@@ -584,7 +679,8 @@ def gates(c: dict) -> dict:
     # sops is the only secret plane. Refused here — before anything is written —
     # so a config naming a plane nothing provides can never scaffold half a tree.
     secrets_provider(c)
-    return {**features, "bucket": bucket, "intake": intake == "wired"}
+    return {**features, "bucket": bucket, "intake": intake == "wired",
+            INGRESS_TUNNEL: ingress_mode(c) == INGRESS_TUNNEL}
 
 
 def secrets_provider(c: dict) -> str:
@@ -631,6 +727,7 @@ def render_staged(c: dict) -> None:
         sys.exit(f"{shown_rel(STAGED)} is missing — this instance repo is not a "
                  f"faithful copy of the template, and clusters/ cannot be generated")
     open_gates, rendered, removed = gates(c), 0, []
+    mode = ingress_mode(c)
     refuse_symlinks_under_staged()
     for src in sorted(STAGED.rglob("*.yaml")):
         rel = str(src.relative_to(STAGED))
@@ -640,10 +737,11 @@ def render_staged(c: dict) -> None:
         if not closed:
             dst.parent.mkdir(parents=True, exist_ok=True)
             try:
-                dst.write_text(orbit_features.apply_blocks(
-                    src.read_text(), open_gates, f"provisioning/clusters/{rel}"))
+                text = orbit_features.apply_blocks(
+                    src.read_text(), open_gates, f"provisioning/clusters/{rel}")
             except orbit_features.FeatureError as e:
                 sys.exit(str(e))
+            dst.write_text(apply_ingress_blocks(text, mode, f"provisioning/clusters/{rel}"))
             rendered += 1
         elif dst.exists():
             assert _stays_under_clusters(dst), f"refusing to delete {dst} outside clusters/"
@@ -739,6 +837,7 @@ GATE_REASON = {
              "left core, and the next init removes what they rendered",
     "bucket": "no objectStorage.buckets.platform declared",
     "intake": "intakeIngress is not `wired` — the intake has no public door",
+    INGRESS_TUNNEL: "ingress.mode is not `cloudflare-tunnel` — the node's own ports are the door",
 }
 
 
@@ -892,7 +991,7 @@ _TOKEN_NUMERIC = frozenset({"contacts.telegramChatId", "orbitd.reconcilePeriodS"
 
 # Fields whose value is an enumerated word validated elsewhere (`off` reads as a boolean
 # in YAML 1.1, and it is quoted where it lands): the round-trip rule does not apply.
-_TOKEN_ENUMERATED = frozenset({"orbitd.applyMode"})
+_TOKEN_ENUMERATED = frozenset({"orbitd.applyMode", "objectStorage.pathStyle"})
 
 # Fields that land only INSIDE a longer string (`image: ghcr.io/<owner>/orbitd:<tag>`),
 # which YAML reads as one string whatever the part would read as alone: held to the image
@@ -1091,6 +1190,25 @@ def refuse_unless_endpoint_url(endpoint) -> None:
         sys.exit("objectStorage.endpoint is not https://<host> with no userinfo, path or query")
     if port is not None and not 1 <= port <= 65535:
         sys.exit("objectStorage.endpoint names a port outside 1..65535")
+
+
+STORAGE_REGION = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?")
+
+
+def refuse_unless_storage_options(obj) -> None:
+    """The two optional fields of objectStorage. `region` is rendered into Loki's s3 block
+    and signs the backup scripts' bucket requests: one lowercase label, as the derived
+    one is. `pathStyle` is a YAML boolean and nothing else: the word "false" in quotes is
+    a string, and a string read as true would address the bucket the other way round.
+    Refused by field, never repeated."""
+    if not isinstance(obj, dict):
+        return
+    if "region" in obj and not (isinstance(obj["region"], str) and STORAGE_REGION.fullmatch(obj["region"])):
+        sys.exit("objectStorage.region is not a region name (lowercase letters, digits and dashes) — "
+                 "remove the field to use the first label of objectStorage.endpoint's host")
+    if "pathStyle" in obj and not isinstance(obj["pathStyle"], bool):
+        sys.exit("objectStorage.pathStyle is not true or false (a YAML boolean, unquoted) — "
+                 "remove the field for the default, true")
 
 
 def fill_probe_url(url: str, tokens: dict) -> str:
