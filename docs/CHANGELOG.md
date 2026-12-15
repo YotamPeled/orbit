@@ -11,7 +11,7 @@ apply`) — `make verify` stage6 then proves the live platform is the committed 
 
 ## Unreleased
 
-## v1.1.0 — tunnel ingress, cross-project connections, multi-arch images
+## v1.1.0 (2026-12-15) — tunnel ingress, cross-project connections, multi-arch images
 
 Nothing here changes an instance that changes nothing in its config or catalog, except
 where a line says "every instance".
