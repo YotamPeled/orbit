@@ -50,15 +50,17 @@ ENTRY_SHAPE: dict[str, Any] = {
         },
     },
     "components": "a list; each item is `chart.properties.components.items` (name, kind web|worker|cron, image, "
-                  "port, path, memory, env, schedule, ...) plus three keys the generator reads itself: `repo` "
+                  "port, path, memory, env, schedule, ...) plus four keys the generator reads itself: `repo` "
                   "(the repository that builds it), `environments` (the environments it runs in; all when left "
-                  "out) and `hosts` (the hostnames a web component answers on; all when left out). No `tag`: "
-                  "orbit_deploy_ship writes tags",
+                  "out), `hosts` (the hostnames a web component answers on; all when left out) and `allowFrom` "
+                  "([{project, component}] on a web component: the components of other projects that may call "
+                  "it, each of which names it in its own `egress.services`; a connection holds only when both "
+                  "sides declare it). No `tag`: orbit_deploy_ship writes tags",
 }
 ENTRY_KEYS = frozenset(ENTRY_SHAPE)
 ENVIRONMENT_KEYS = frozenset(ENTRY_SHAPE["environments"]["<env>"])
 COMPONENT_OVERRIDE_KEYS = frozenset({"cpu", "drain", "env", "memory", "memoryLimit", "replicas"})
-GENERATOR_COMPONENT_KEYS = frozenset({"repo", "environments", "hosts"})
+GENERATOR_COMPONENT_KEYS = frozenset({"repo", "environments", "hosts", "allowFrom"})
 
 
 class CatalogSchema(BaseModel):

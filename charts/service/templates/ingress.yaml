@@ -80,6 +80,64 @@ spec:
 {{- end }}
 
 {{- /*
+The paths a web component asked to be served without a trace (`tracingExcludePaths`): a
+second Ingress for the same hosts and the same backend, with tracing switched off on its
+routers. Its rules are longer than the component's own, so Traefik prefers them for
+exactly those paths. It carries the SAME basic-auth guard as the Ingress above: a path
+that is not traced is not a path that is open. The generator has already refused a path
+that lies outside the component's own, or under another component's.
+*/ -}}
+{{- $quiet := list -}}
+{{- range $c := $webs -}}{{- if $c.tracingExcludePaths -}}{{- $quiet = append $quiet $c -}}{{- end -}}{{- end -}}
+{{- if and $quiet .Values.hostnames }}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ .Values.project }}-notrace
+  labels:
+    app.kubernetes.io/instance: {{ .Values.project }}
+    orbit.local/env: {{ .Values.env }}
+  annotations:
+    traefik.ingress.kubernetes.io/router.observability.tracing: "false"
+    {{- if .Values.protected }}
+    traefik.ingress.kubernetes.io/router.middlewares: {{ .Release.Namespace }}-basic-auth@kubernetescrd
+    {{- end }}
+spec:
+  ingressClassName: {{ .Values.ingressClass }}
+  {{- $managed := list }}
+  {{- range .Values.tlsGroups }}{{- if .managed }}{{- $managed = append $managed . }}{{- end }}{{- end }}
+  {{- with $managed }}
+  tls:
+    {{- range . }}
+    - secretName: {{ .secretName }}
+      hosts: {{ toYaml .hosts | nindent 8 }}
+    {{- end }}
+  {{- end }}
+  rules:
+    {{- range $host := .Values.hostnames }}
+    {{- $here := list }}
+    {{- range $c := $quiet }}{{- if or (not $c.hosts) (has $host $c.hosts) }}{{- $here = append $here $c }}{{- end }}{{- end }}
+    {{- if $here }}
+    - host: {{ $host | quote }}
+      http:
+        paths:
+          {{- range $c := $here }}
+          {{- range $p := $c.tracingExcludePaths }}
+          - path: {{ $p | quote }}
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ include "service.name" (dict "root" $ "comp" $c) }}
+                port:
+                  name: http
+          {{- end }}
+          {{- end }}
+    {{- end }}
+    {{- end }}
+{{- end }}
+
+{{- /*
 Certificates only for hosts the platform does not already cover with its wildcard.
 The generator decides membership; emitting a Certificate for a service with no web
 component would create one that can never be served.
@@ -108,7 +166,10 @@ spec:
 {{- end }}
 {{- end }}
 
-{{- if .Values.protected }}
+{{- /* Only where there is an Ingress to guard: an environment with no web component, or
+     no hostname, has no router, and a Middleware beside nothing named a Secret that
+     nothing ever asked the operator for. */ -}}
+{{- if and .Values.protected $webs .Values.hostnames }}
 ---
 # Created by the chart, not assumed to exist. Traefik disables a router whose middleware
 # is missing, which turns "protected" into an unrouted 404 — failing open in the sense

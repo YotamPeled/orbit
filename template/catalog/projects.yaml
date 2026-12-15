@@ -61,6 +61,10 @@ projects: []
 #                                  # metrics on another port (`metrics: {port: ...}` is
 #                                  # scraped inside the cluster) or sits under a narrower
 #                                  # path (`path: /api`).
+#         # Optional: path prefixes under `path` that Traefik serves without a trace (a
+#         # link whose URL carries a one-time token, say). Same hosts, same component,
+#         # same basic-auth guard; only the tracing is off.
+#         # tracingExcludePaths: [/accounts/confirm/]
 #         memory: 256Mi            # request AND limit; size it to observed usage
 #         probePath: /healthz      # must not depend on the database
 #         readinessPath: /readyz  # optional: readiness uses this, liveness keeps probePath
@@ -85,6 +89,27 @@ projects: []
 #         env:
 #           PGHOST:     {secret: widgets-db-app, key: host}
 #           PGPASSWORD: {secret: widgets-db-app, key: password}
+#
+# What a component may reach, and who may reach it. Without `egress` a component reaches
+# the internet and its own namespace; with it, only what it names (plus DNS, its siblings
+# and the trace collector):
+#
+#         egress:
+#           cidrs: [dns, postgres, public-https]   # aliases: the two cluster ones, TCP 443
+#                                                  # to the public internet, and the org's
+#                                                  # own (instance/config.yaml egressTargets)
+#           services:                              # a web component of ANOTHER project, in
+#             - {project: ledger, component: api, port: 8080}   # the same environment
+#
+# A connection to another project exists only when both components declare it. The one
+# being called (a `kind: web` component; `port` above is its own `port`) says who may:
+#
+#         allowFrom:
+#           - {project: widgets, component: importer}
+#
+# One half without the other, a component or port that is not there, a project that is
+# not in this catalog, or an environment the other project does not have, is refused by
+# `make sync`. dev talks to dev and prod to prod; nothing names an environment.
 
 # The agent plane (the AGENT-PLANE.md record, v2: a removed record, see docs/README.md in
 # orbit-core, "Retired design records"; the plane itself is V2, docs/V1.md §9). An agent is a catalog entry

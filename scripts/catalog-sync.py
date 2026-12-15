@@ -377,7 +377,7 @@ COMPONENT_OVERRIDE_KEYS = frozenset({"cpu", "drain", "env", "memory", "memoryLim
 # name instead of the intended one).
 ENV_KEYS = frozenset({"enabled", "branch", "hostnames", "customDomains", "expose", "components"})
 # Component keys the generator consumes itself and strips before the chart sees them.
-GENERATOR_COMPONENT_KEYS = frozenset({"repo", "environments", "hosts"})
+GENERATOR_COMPONENT_KEYS = frozenset({"repo", "environments", "hosts", "allowFrom"})
 # A component name becomes part of a Kubernetes object name (<project>-<component>), a
 # NetworkPolicy name and a tags.yaml key: the chart's own pattern, applied here first.
 COMPONENT_NAME_RE = re.compile(r"[a-z0-9]([a-z0-9-]{0,20}[a-z0-9])?")
@@ -1048,6 +1048,52 @@ SCRATCH_TOO_LARGE = (
 )
 
 
+def _p(path) -> str:
+    """A URL path for a message: repeated part by part, each part only when it fits."""
+    text = str(path)
+    if text == "/":
+        return "'/'"
+    tail = "/" if text.endswith("/") else ""
+    return "'" + display.shown_parts(text[:len(text) - len(tail)]) + tail + "'"
+
+
+def check_tracing_exclude_paths(pid: str, env: str, components: list[dict]) -> None:
+    """Refuse a `tracingExcludePaths` entry the chart's second Ingress would route wrongly.
+
+    The chart serves each entry from an Ingress of its own, to the component that
+    declared it. Traefik matches a path as a plain prefix and prefers the longer rule,
+    so an entry is only safe when the main Ingress already sends that path to the same
+    component: it lies under the component's own `path` (and is longer, or the two rules
+    would tie), and no other component on a shared host owns a path in between. Left
+    unchecked, `/api/login` excluded on the site would take that path away from the api.
+    """
+    webs = [c for c in components if (c.get("kind") or "web") == "web" and c.get("port")]
+    for c in components:
+        paths = c.get("tracingExcludePaths")
+        if paths is None:
+            continue
+        where = f"{_r(pid)}/{_r(env)} component {_r(c.get('name'))}"
+        if not isinstance(paths, list) or not paths or not all(isinstance(x, str) for x in paths):
+            sys.exit(f"{where} declares tracingExcludePaths as {_r(paths)} — it must be a "
+                     f"non-empty list of paths; remove the key to trace every path")
+        if c not in webs:
+            sys.exit(f"{where} declares tracingExcludePaths, and it is not a `kind: web` "
+                     f"component with a `port` — no request is routed to it")
+        own = c.get("path") or "/"
+        for path in paths:
+            if not path.startswith(own) or path == own:
+                sys.exit(f"{where}: tracingExcludePaths entry {_p(path)} is not a path under "
+                         f"the component's own ({_p(own)}) — only a part of what is routed "
+                         f"to a component can be served without a trace")
+            for other in webs:
+                theirs = other.get("path") or "/"
+                shared = not c.get("hosts") or not other.get("hosts") or set(c["hosts"]) & set(other["hosts"])
+                if other is not c and shared and len(theirs) > len(own) and path.startswith(theirs):
+                    sys.exit(f"{where}: tracingExcludePaths entry {_p(path)} is routed to "
+                             f"component {_r(other.get('name'))} (its path is {_p(theirs)}) — "
+                             f"declare it on that component")
+
+
 def check_component_scratch(comp: dict) -> None:
     """Refuse a memory-backed scratch volume that cannot fit under the cgroup limit."""
     scratch = comp.get("scratch")
@@ -1075,8 +1121,15 @@ def check_component_scratch(comp: dict) -> None:
 # address on the internet that differs per org and comes from the instance as
 # `egressTargets: {<alias>: [<cidr>, ...]}`. The core carries no org's addresses.
 EGRESS_LABEL = "orbit.local/egress"
-EGRESS_BUILTIN_ALIASES = ("dns", "postgres")
-EGRESS_KNOWN_KEYS = frozenset({"cidrs"})
+EGRESS_BUILTIN_ALIASES = ("dns", "postgres", "public-https")
+EGRESS_KNOWN_KEYS = frozenset({"cidrs", "services"})
+# `public-https`: TCP 443 to the internet and to nothing else an address can name. The
+# excepted ranges are the private networks (the pod and service networks among them),
+# link-local (the cloud metadata address), carrier-grade NAT, loopback, multicast and
+# the reserved block: a component narrowed to "the public web" reaches no neighbour, no
+# node and no metadata service through this alias.
+EGRESS_PUBLIC_HTTPS_EXCEPT = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16",
+                              "100.64.0.0/10", "127.0.0.0/8", "224.0.0.0/4", "240.0.0.0/4")
 EGRESS_LINK_LOCAL = ipaddress.ip_network("169.254.0.0/16")
 EGRESS_LINK_LOCAL6 = ipaddress.ip_network("fe80::/10")
 # The whole IPv4-mapped IPv6 space. A v6 range inside it — or containing it —
@@ -1298,13 +1351,20 @@ def check_component_egress(pid: str, env: str, comp: dict, targets: dict,
                  f"e.g. egress: {{cidrs: [postgres, dns]}}")
     if "hosts" in egress:
         sys.exit(f"{where} declares egress.hosts, which needs the shared egress proxy "
-                 f"that does not exist yet — declare only egress.cidrs in this phase")
+                 f"that does not exist yet — declare egress.cidrs (address aliases) or "
+                 f"egress.services (components of another project)")
     unknown = sorted(set(egress) - EGRESS_KNOWN_KEYS, key=str)
     if unknown:
         sys.exit(f"{where} declares unknown egress key {_r(unknown[0])} "
                  f"(known: {sorted(EGRESS_KNOWN_KEYS)})")
-    cidrs = egress.get("cidrs")
-    if (not isinstance(cidrs, list) or not cidrs
+    # `services` (components of another project, resolved by peer_links) may stand alone:
+    # the component then reaches those, its siblings and the platform's own paths.
+    services = egress.get("services")
+    if "services" in egress and (not isinstance(services, list) or not services):
+        sys.exit(f"{where} declares egress.services as {_r(services)} — it must be a non-empty "
+                 f"list of {{project, component, port}} entries")
+    cidrs = egress.get("cidrs", [] if services else None)
+    if (not isinstance(cidrs, list) or (not cidrs and "cidrs" in egress) or (not cidrs and not services)
             or not all(isinstance(a, str) and a for a in cidrs)):
         sys.exit(f"{where} declares egress.cidrs as {_r(cidrs)} — it must be a non-empty "
                  f"list of alias names; an empty grant reads as deny-everything on apply")
@@ -1341,6 +1401,232 @@ def check_component_egress(pid: str, env: str, comp: dict, targets: dict,
     return aliases
 
 
+# Cross-project connections. A component of one project may call a web component of
+# another project IN THE SAME ENVIRONMENT, and only when both say so:
+#
+#   the caller:    egress: {services: [{project: <id>, component: <name>, port: <n>}]}
+#   the callee:    allowFrom: [{project: <id>, component: <name>}]
+#
+# One half alone is refused, never rendered: a caller's half alone would be a pod that
+# may dial a door that stays shut, and a callee's half alone would open a door on the
+# word of one project about another. Nothing here can name an environment (there is no
+# such key), the agent plane, the platform layer, a namespace that is not a catalog
+# project's, or the project itself (its components share a namespace already).
+PEER_SERVICE_KEYS = ("project", "component", "port")
+PEER_ALLOW_KEYS = ("project", "component")
+
+
+def _peer_entry(where: str, field: str, entry, keys: tuple) -> tuple:
+    """One entry of egress.services or allowFrom, as (project, component[, port])."""
+    if not isinstance(entry, dict):
+        sys.exit(f"{where}: every {field} entry is a mapping with the keys "
+                 f"{', '.join(keys)} (got {_r(entry)})")
+    unknown = sorted(set(entry) - set(keys), key=str)
+    if unknown:
+        hint = (" — a connection stays inside one environment: each environment's copy of "
+                "this component is connected to the same environment's copy of the other"
+                if str(unknown[0]) in ("env", "environment", "environments", "namespace") else "")
+        sys.exit(f"{where}: {field} entry has the unknown key {_r(unknown[0], 'key')} "
+                 f"(the keys are: {', '.join(keys)}){hint}")
+    missing = [k for k in keys if entry.get(k) is None]
+    if missing:
+        sys.exit(f"{where}: {field} entry names no `{missing[0]}` (the keys are: {', '.join(keys)})")
+    project, component = entry["project"], entry["component"]
+    if not isinstance(project, str) or not ID_RE.fullmatch(project):
+        sys.exit(f"{where}: {field} entry's project {_r(project)} is not a project id")
+    if not isinstance(component, str) or not COMPONENT_NAME_RE.fullmatch(component):
+        sys.exit(f"{where}: {field} entry's component {_r(component)} is not a component name")
+    if "port" not in keys:
+        return project, component
+    port = entry["port"]
+    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+        sys.exit(f"{where}: {field} entry's port {_r(port)} is not a port number (1..65535, unquoted)")
+    return project, component, port
+
+
+def rendered_environments(p: dict) -> list[str]:
+    """The environments a project is rendered into: prod, and every other one that is
+    enabled. None for a project that is not hosted here."""
+    if p.get("hosted", "self") != "self" or p.get("managed_elsewhere"):
+        return []
+    return sorted(str(env) for env, cfg in (p.get("environments") or {}).items()
+                  if env == "prod" or (cfg or {}).get("enabled"))
+
+
+def _component_port(c: dict):
+    """The port a web component listens on, or None when it is not a web component with one."""
+    if (c.get("kind") or "web") != "web":
+        return None
+    port = c.get("port")
+    return port if isinstance(port, int) and not isinstance(port, bool) else None
+
+
+def peer_links(projects: list) -> tuple[dict, dict]:
+    """Resolve every cross-project connection of the catalog, or refuse the catalog.
+
+    Returns (calls, admits), both keyed by (project, environment):
+      calls[(p, e)][component]  = [{namespace, project, component, port}, ...]
+      admits[(p, e)][component] = {"port": n, "from": [{namespace, project, component}, ...]}
+    Every entry of one has its counterpart in the other: the two NetworkPolicies of a
+    connection are rendered from one fact.
+    """
+    by_id = {p.get("id"): p for p in projects if isinstance(p, dict)}
+    wants: dict[tuple, list] = {}    # (project, component) -> [(project, component, port)]
+    grants: dict[tuple, list] = {}   # (project, component) -> [(project, component)]
+
+    def target(where: str, field: str, pid, project: str, component: str) -> None:
+        if project == pid:
+            sys.exit(f"{where}: {field} names its own project {_r(project)} — the components of "
+                     f"one project share a namespace and reach each other without a connection")
+        if project in (AGENTS_PROJECT, PLATFORM_PROJECT):
+            sys.exit(f"{where}: {field} names {_r(project)}, which is not a tenant project — "
+                     f"a connection joins two projects of the catalog and nothing else")
+        other = by_id.get(project)
+        if other is None:
+            sys.exit(f"{where}: {field} names project {_r(project)}, and the catalog has no such "
+                     f"project — a connection joins two projects of the catalog and nothing else")
+        if other.get("hosted", "self") != "self" or other.get("managed_elsewhere"):
+            sys.exit(f"{where}: {field} names project {_r(project)}, which does not run on this "
+                     f"platform — there is no pod of it to connect to")
+        if component not in {c.get("name") for c in (other.get("components") or []) if isinstance(c, dict)}:
+            sys.exit(f"{where}: {field} names {_r(project)}/{_r(component)}, and project "
+                     f"{_r(project)} has no component {_r(component)}")
+
+    for p in projects:
+        pid = p.get("id")
+        for c in (p.get("components") or []):
+            if not isinstance(c, dict):
+                continue
+            name = c.get("name")
+            where = f"{_r(pid)} component {_r(name)}"
+            egress = c.get("egress")
+            if isinstance(egress, dict) and "services" in egress:
+                services = egress["services"]
+                if not isinstance(services, list) or not services:
+                    sys.exit(f"{where} declares egress.services as {_r(services)} — it must be a "
+                             f"non-empty list of {{project, component, port}} entries")
+                if pid in (AGENTS_PROJECT, PLATFORM_PROJECT):
+                    sys.exit(f"{where}: egress.services is not available to {_r(pid)}")
+                for entry in services:
+                    project, component, port = _peer_entry(where, "egress.services", entry, PEER_SERVICE_KEYS)
+                    target(where, "egress.services", pid, project, component)
+                    if any((project, component) == seen[:2] for seen in wants.get((pid, name), [])):
+                        sys.exit(f"{where}: egress.services names {_r(project)}/{_r(component)} twice")
+                    wants.setdefault((pid, name), []).append((project, component, port))
+            if "allowFrom" in c:
+                allow = c["allowFrom"]
+                if not isinstance(allow, list) or not allow:
+                    sys.exit(f"{where} declares allowFrom as {_r(allow)} — it must be a non-empty "
+                             f"list of {{project, component}} entries")
+                if pid in (AGENTS_PROJECT, PLATFORM_PROJECT):
+                    sys.exit(f"{where}: allowFrom is not available to {_r(pid)}")
+                if _component_port(c) is None:
+                    sys.exit(f"{where} declares allowFrom, and it is not a `kind: web` component "
+                             f"with a `port` — it has no Service and no port to be called on")
+                for entry in allow:
+                    project, component = _peer_entry(where, "allowFrom", entry, PEER_ALLOW_KEYS)
+                    target(where, "allowFrom", pid, project, component)
+                    if (project, component) in grants.get((pid, name), []):
+                        sys.exit(f"{where}: allowFrom names {_r(project)}/{_r(component)} twice")
+                    grants.setdefault((pid, name), []).append((project, component))
+
+    # who exists where: (project, environment) -> the names of its components there
+    present = {(p.get("id"), env): {c.get("name"): c for c in components_for(p, env)}
+               for p in projects for env in rendered_environments(p)}
+    calls: dict[tuple, dict] = {}
+    admits: dict[tuple, dict] = {}
+    for (pid, env), mine in sorted(present.items(), key=lambda kv: (str(kv[0][0]), kv[0][1])):
+        for name in sorted(mine):
+            where = f"{_r(pid)}/{_r(env)} component {_r(name)}"
+            for project, component, port in wants.get((pid, name), []):
+                theirs = present.get((project, env))
+                if theirs is None:
+                    sys.exit(f"{where} connects to {_r(project)}/{_r(component)}, and project "
+                             f"{_r(project)} has no environment {_r(env)} — a connection stays "
+                             f"inside one environment. Give {_r(project)} that environment, or "
+                             f"keep {_r(name)} out of it with `environments:`")
+                callee = theirs.get(component)
+                if callee is None:
+                    sys.exit(f"{where} connects to {_r(project)}/{_r(component)}, which does not "
+                             f"exist in environment {_r(env)} (its `environments:` leaves it out)")
+                listens = _component_port(callee)
+                if listens is None:
+                    sys.exit(f"{where} connects to {_r(project)}/{_r(component)}, which is not a "
+                             f"`kind: web` component with a `port` — it has no Service to call")
+                if listens != port:
+                    sys.exit(f"{where} connects to {_r(project)}/{_r(component)} on port {port}, "
+                             f"and that component listens on {listens}")
+                if (pid, name) not in grants.get((project, component), []):
+                    sys.exit(f"{where} connects to {_r(project)}/{_r(component)}, and "
+                             f"{_r(project)}/{_r(component)} does not admit it — a connection is "
+                             f"declared on both components. Add `allowFrom: [{{project: {pid}, "
+                             f"component: {name}}}]` to {_r(project)}/{_r(component)}")
+                calls.setdefault((pid, env), {}).setdefault(name, []).append(
+                    {"namespace": f"{project}-{env}", "project": project, "component": component, "port": port})
+                admits.setdefault((project, env), {}).setdefault(
+                    component, {"port": listens, "from": []})["from"].append(
+                    {"namespace": f"{pid}-{env}", "project": pid, "component": name})
+    # The admitting half, once every calling half stood: wherever the caller it names runs
+    # beside the component, the caller must have said so too. Where the caller does not
+    # run, nothing is admitted and nothing is rendered.
+    for (pid, env), mine in sorted(present.items(), key=lambda kv: (str(kv[0][0]), kv[0][1])):
+        for name in sorted(mine):
+            where = f"{_r(pid)}/{_r(env)} component {_r(name)}"
+            for project, component in grants.get((pid, name), []):
+                caller = (present.get((project, env)) or {}).get(component)
+                if caller is None:
+                    continue
+                if not any((pid, name) == want[:2] for want in wants.get((project, component), [])):
+                    sys.exit(f"{where} admits {_r(project)}/{_r(component)}, and "
+                             f"{_r(project)}/{_r(component)} declares no connection to it — a "
+                             f"connection is declared on both components. Add `egress: {{services: "
+                             f"[{{project: {pid}, component: {name}, port: {_component_port(mine[name])}}}]}}` "
+                             f"to {_r(project)}/{_r(component)}, or remove the allowFrom entry")
+    return calls, admits
+
+
+def _peer_selector(peer: dict) -> dict:
+    """One component's pods in one namespace: namespace AND pod in a single element (two
+    elements would read as "that namespace, or pods with these labels here")."""
+    return {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": peer["namespace"]}},
+            "podSelector": {"matchLabels": {"app.kubernetes.io/name": peer["component"],
+                                            "app.kubernetes.io/instance": peer["project"]}}}
+
+
+def peer_policies(namespace: str, calls: dict, admits: dict) -> list[dict]:
+    """The NetworkPolicies of one namespace's cross-project connections: `peer-egress-<c>`
+    lets a calling component out to exactly the pods and port it named, `peer-ingress-<c>`
+    lets exactly the named callers in on the component's own port. Both ADD to what the
+    namespace's other policies allow; neither replaces one."""
+    docs = []
+    for comp in sorted(calls):
+        docs.append({
+            "apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
+            "metadata": {"name": f"peer-egress-{comp}", "namespace": namespace},
+            "spec": {
+                # the caller declared `egress`, so it carries the label and has left the
+                # namespace's open grant: this rule is the only way to its peer
+                "podSelector": {"matchLabels": {"app.kubernetes.io/name": comp,
+                                                EGRESS_LABEL: _egress_label_value()}},
+                "policyTypes": ["Egress"],
+                "egress": [{"to": [_peer_selector(peer)],
+                            "ports": [{"protocol": "TCP", "port": peer["port"]}]}
+                           for peer in sorted(calls[comp], key=lambda x: (x["namespace"], x["component"]))],
+            }})
+    for comp in sorted(admits):
+        docs.append({
+            "apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
+            "metadata": {"name": f"peer-ingress-{comp}", "namespace": namespace},
+            "spec": {
+                "podSelector": {"matchLabels": {"app.kubernetes.io/name": comp}},
+                "policyTypes": ["Ingress"],
+                "ingress": [{"from": [_peer_selector(peer) for peer in
+                                      sorted(admits[comp]["from"], key=lambda x: (x["namespace"], x["component"]))],
+                             "ports": [{"protocol": "TCP", "port": admits[comp]["port"]}]}],
+            }})
+    return docs
+
+
 def _dns_egress_rule() -> dict:
     """Egress to the cluster resolver: without it a component narrowed to one
     external range cannot resolve the hostname that range exists to reach."""
@@ -1371,6 +1657,12 @@ def component_egress_rules(pid: str, aliases: list[str], targets: dict) -> list[
                 "to": [{"podSelector": {"matchLabels": {
                     "cnpg.io/cluster": f"{pid}-db"}}}],
                 "ports": [{"protocol": "TCP", "port": 5432}],
+            })
+        elif alias == "public-https":
+            rules.append({
+                "to": [{"ipBlock": {"cidr": "0.0.0.0/0",
+                                    "except": list(EGRESS_PUBLIC_HTTPS_EXCEPT)}}],
+                "ports": [{"protocol": "TCP", "port": 443}],
             })
         else:
             # Rendered canonical: validation above admits only canonical networks,
@@ -1705,27 +1997,31 @@ def derived_quota(components: list[dict], database: dict | None, wal: bool = Fal
     (no `language:`, including the agent plane) keep the app numbers.
     The database is not an instrumented component and is not floored.
 
-    requests.memory = Σ (replicas × per-pod request) + largest non-singleton
-                      web per-pod request + the database request if declared.
+    requests.memory = Σ (replicas × per-pod request) + one surge pod's request for
+                      every component that rolls + the database request if declared.
     limits.memory   = the same sum over per-pod limits (memoryLimit, else the
                       request, then the INIT floor if instrumented).
-    requests.cpu    = Σ (replicas × per-pod cpu) + that surge pod's cpu + the
+    requests.cpu    = Σ (replicas × per-pod cpu) + the surge pods' cpu + the
                       database cpu, rounded up to the next 0.5 core. Database
                       cpu is in the sum so the quota that *names* requests.cpu
                       can still admit the Cluster (charts/service/templates/
                       database.yaml: a named quota makes the request compulsory,
                       and a Cluster that does not fit sits at zero instances).
-    pods            = Σ replicas + 1 surge + database instances + 2 (jobs/probes),
-                      minimum 6.
+    pods            = Σ replicas + the surge pods (one at least) + database instances
+                      + 2 (jobs/probes), minimum 6.
     persistentvolumeclaims is the existing constant 4.
 
-    Quantities render as Mi / m strings. The surge term is the largest `kind: web`
-    component that actually rolls (maxSurge: 1), compared after the INIT floor;
-    a singleton Recreate web does not surge and does not contribute.
+    Quantities render as Mi / m strings. Every `kind: web` and `kind: worker` component
+    that is not a singleton is a Deployment the chart rolls with maxSurge: 1,
+    maxUnavailable: 0, so a ship that moves several of them at once holds one extra pod
+    of each (after the INIT floor) until the new ones are ready. Until v1.1.0 only the
+    largest web component's surge pod was counted: a project's api and worker shipped
+    together, the second surge pod was refused by the quota, and with maxUnavailable: 0
+    that rollout could not go forward. A singleton (Recreate) does not surge.
     """
     req_mem = lim_mem = cpu_m = 0.0
     replicas_sum = 0
-    largest_web: tuple[float, float, float] | None = None
+    surge_pods = 0
     for c in components:
         n, req, lim, cpu = _component_resources(c)
         req, lim, cpu = _pod_quota(c, req, lim, cpu)
@@ -1734,13 +2030,11 @@ def derived_quota(components: list[dict], database: dict | None, wal: bool = Fal
         lim_mem += n * lim
         cpu_m += n * cpu
         kind = c.get("kind") or "web"
-        if kind == "web" and not c.get("singleton"):
-            if largest_web is None or req > largest_web[0]:
-                largest_web = (req, lim, cpu)
-    if largest_web:
-        req_mem += largest_web[0]
-        lim_mem += largest_web[1]
-        cpu_m += largest_web[2]
+        if kind in ("web", "worker") and not c.get("singleton"):
+            req_mem += req
+            lim_mem += lim
+            cpu_m += cpu
+            surge_pods += 1
     db_instances = 0
     if database:
         defaults = _database_chart_defaults()
@@ -1775,7 +2069,7 @@ def derived_quota(components: list[dict], database: dict | None, wal: bool = Fal
             req_mem += b_req
             lim_mem += b_lim
             cpu_m += b_cpu
-    pods = max(6, replicas_sum + 1 + db_instances + 2)
+    pods = max(6, replicas_sum + max(1, surge_pods) + db_instances + 2)
     return {
         "requests.cpu": f"{_ceil_cpu_to_half_cores_millis(cpu_m)}m",
         "requests.memory": _format_mi(req_mem),
@@ -3437,6 +3731,9 @@ def main(probe_digest=_sha256_hexdigest) -> int:
     # Refuse a tenant that names an agent-plane credential BEFORE the synthetic plane is
     # appended (the plane is the only thing allowed to name them).
     check_reserved_secrets(projects)
+    # Cross-project connections are a fact about two projects: resolved here, over the
+    # catalog's own projects, before either is rendered.
+    peer_calls, peer_admits = peer_links(projects)
     # (id, env) -> generator-BUILT manifests that travel with that Application. A local
     # dict, deliberately not addressable from any catalog entry: the render loop reads
     # extras from HERE, never off the project dict.
@@ -3606,7 +3903,9 @@ def main(probe_digest=_sha256_hexdigest) -> int:
                 "env": env,
                 "hostnames": sorted(hosts),
                 "tlsGroups": tls_groups(pid, env, hosts, defaults, zones),
-                # `repo` and `environments` are stripped: both are generator directives.
+                # `repo`, `environments` and `allowFrom` are stripped: generator directives.
+                # (`allowFrom` is the admitting half of a cross-project connection: it
+                # becomes a NetworkPolicy in namespaces.yaml, and the chart has no use for it.)
                 # `repo` says which repository BUILDS a component, which the dispatch
                 # authorization check needs and the chart has no use for; leaving it in put
                 # build-time metadata into the deployed manifest, where a reader would
@@ -3618,7 +3917,7 @@ def main(probe_digest=_sha256_hexdigest) -> int:
                 # pull an image an Orbit registry never has (docs/V1.md §8).
                 "components": [
                     {k: v for k, v in {**c, "tag": tags.get(f"{pid}/{env}/{c['name']}", c.get("tag"))}.items()
-                     if k not in ("repo", "environments") and not (k == "tag" and v in (None, ""))}
+                     if k not in ("repo", "environments", "allowFrom") and not (k == "tag" and v in (None, ""))}
                     for c in components_for(p, env)
                 ],
                 # Non-prod is protected by default: a dev URL is a public URL, and
@@ -3707,6 +4006,7 @@ def main(probe_digest=_sha256_hexdigest) -> int:
             # helm. `drain:` is an integer on the component dict and rides the copy above.
             for comp in values["components"]:
                 check_component_scratch(comp)
+            check_tracing_exclude_paths(pid, env, values["components"])
             # Per-component egress is validated here, at generation, so a catalog that
             # names an address nobody declared dies in `make check` rather than
             # rendering a lockdown that is really an open pod. The declared aliases
@@ -3793,7 +4093,9 @@ def main(probe_digest=_sha256_hexdigest) -> int:
                                "components": values["components"],
                                "database": values.get("database"),
                                "wal": bool(values.get("s3")) and bool(values.get("database")),
-                               "narrowed": narrowed, "targets": targets})
+                               "narrowed": narrowed, "targets": targets,
+                               "peerCalls": peer_calls.get((pid, env)) or {},
+                               "peerAdmits": peer_admits.get((pid, env)) or {}})
 
     # --- namespaces + quotas + pull secret placeholders -----------------------
     docs = []
@@ -3962,6 +4264,9 @@ def main(probe_digest=_sha256_hexdigest) -> int:
                     "egress": component_egress_rules(
                         ns["project"], narrowed[comp_name], ns.get("targets") or {}),
                 }})
+
+        # The two halves of every cross-project connection this namespace is part of.
+        docs.extend(peer_policies(ns["name"], ns.get("peerCalls") or {}, ns.get("peerAdmits") or {}))
 
         # orbitd's ConfigMap grant in this namespace (see WRITABLE_KINDS).
         docs.extend(applier_configmaps_rbac(ns["name"]))

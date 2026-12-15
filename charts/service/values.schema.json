@@ -364,7 +364,7 @@
             "pattern": "^[0-9a-f]{64}$"
           },
           "egress": {
-            "description": "The infrastructure this component may reach, by alias: `dns` is the cluster resolver, `postgres` is this tenant's own database, anything else is an org-specific address range the instance declares as egressTargets. A component that declares egress carries the orbit.local/egress label on its pods and leaves the namespace's open egress grant. Closed so `cidr:` for `cidrs:` fails here rather than rendering as no egress at all.",
+            "description": "What this component may reach. `cidrs` names infrastructure by alias: `dns` is the cluster resolver, `postgres` is this tenant's own database, `public-https` is TCP 443 to the internet and to no private, link-local or reserved range, anything else is an org-specific address range the instance declares as egressTargets. `services` names web components of OTHER projects in the same environment; each must admit this component with `allowFrom` in the catalog, and the generator renders the two NetworkPolicies of the connection. A component that declares egress carries the orbit.local/egress label on its pods and leaves the namespace's open egress grant. Closed so `cidr:` for `cidrs:` fails here rather than rendering as no egress at all.",
             "type": "object",
             "additionalProperties": false,
             "properties": {
@@ -373,7 +373,45 @@
                 "items": {
                   "type": "string"
                 }
+              },
+              "services": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "project",
+                    "component",
+                    "port"
+                  ],
+                  "properties": {
+                    "project": {
+                      "type": "string",
+                      "pattern": "^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$"
+                    },
+                    "component": {
+                      "type": "string",
+                      "pattern": "^[a-z0-9]([a-z0-9-]{0,20}[a-z0-9])?$"
+                    },
+                    "port": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 65535
+                    }
+                  }
+                }
               }
+            }
+          },
+          "tracingExcludePaths": {
+            "description": "Path prefixes of a `kind: web` component that Traefik serves without starting or continuing a trace (a path whose URL carries a one-time token, for one). Rendered as a second Ingress, <project>-notrace, with the same hosts, the same backend and the same basic-auth guard, and tracing switched off on its routers. Each path lies under the component's own `path`.",
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "pattern": "^/[A-Za-z0-9._~!$&'()*+,;=:@%/-]*$"
             }
           }
         },

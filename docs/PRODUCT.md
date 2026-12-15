@@ -190,9 +190,10 @@ what the container was seen to use.
 
 **The ResourceQuota is fitted to the entry.** `catalog-sync.py` sums each component's
 replicas × memory and CPU (the chart's defaults when a component names none), adds one
-rolling-update surge pod of the largest `kind: web` component (`maxSurge: 1`), and adds the
+rolling-update surge pod for every `kind: web` and `kind: worker` component that is not a
+singleton (`maxSurge: 1` each, so components shipped together all have room), and adds the
 database's declared memory and CPU. CPU is rounded up to the next half-core; pod count is
-replicas + one surge + database instances + two for jobs and probes, with a floor of six.
+replicas + the surge pods + database instances + two for jobs and probes, with a floor of six.
 
 **Per-environment overrides.** `projects[].environments.<env>.components.<name>` overlays
 `replicas`, `cpu`, `memory`, `memoryLimit` and `drain` for that environment only. Unknown

@@ -2,7 +2,7 @@
 """Regression tests for catalog-derived per-namespace ResourceQuota.
 
 The generator sizes each environment's quota from its components, one surge pod of
-the largest web component, and the database if declared — not a hard-coded 3Gi.
+every component that rolls, and the database if declared — not a hard-coded 3Gi.
 Every generation case runs the repository's real catalog-sync.py in a synthetic
 temporary instance. Nothing is written to the checkout and no network is used.
 
@@ -285,13 +285,53 @@ class CatalogQuotaTest(unittest.TestCase):
             _mi(after["limits.memory"]), _mi(before["limits.memory"]),
             "adding a 1Gi worker must raise limits.memory")
         self.assertGreaterEqual(int(after["pods"]), int(before["pods"]))
-        # The extra replica is one more pod; widgets was already at the floor of 6.
-        self.assertEqual(int(after["pods"]), int(before["pods"]) + 1)
+        # The extra replica is one more pod and, being a Deployment that rolls, one more
+        # surge pod; widgets was already at the floor of 6.
+        self.assertEqual(int(after["pods"]), int(before["pods"]) + 2)
         # The other project is untouched.
         self.assertEqual(self.box.quota("bare-prod"), BARE_QUOTA)
-        # 1Gi extra on top of the hand-computed widgets sum.
-        self.assertEqual(after["requests.memory"], "2432Mi")  # 1408 + 1024
-        self.assertEqual(after["limits.memory"], "2432Mi")
+        # 1Gi extra, and 1Gi for its surge pod, on top of the hand-computed widgets sum.
+        self.assertEqual(after["requests.memory"], "3456Mi")  # 1408 + 1024 + 1024
+        self.assertEqual(after["limits.memory"], "3456Mi")
+
+    def test_every_component_that_rolls_has_room_for_its_surge_pod(self):
+        """The chart rolls every web and worker Deployment that is not a singleton with
+        maxSurge: 1, maxUnavailable: 0. One ship that moves an api and a worker holds one
+        extra pod of EACH until the new ones are ready; counted for the largest web alone
+        (until v1.1.0), the second surge pod was refused by the quota and that rollout
+        could not go forward. Expected values are summed by hand from the rows."""
+        mod = _load_generator()
+        def comp(name, kind, memory, **more):
+            return dict({"name": name, "kind": kind, "image": "example/" + name, "memory": memory, "cpu": "100m"}, **more)
+        for name, components, memory, cpu, pods in (
+                # replicas 128 + surge 128
+                ("one web", [comp("web", "web", "128Mi", port=8080)], "256Mi", "500m", 6),
+                # a worker surges exactly as a web does: 128 + 128
+                ("one worker", [comp("jobs", "worker", "128Mi")], "256Mi", "500m", 6),
+                # (256 + 512) replicas + (256 + 512) surge; cpu 4 x 100m
+                ("a web and a worker", [comp("api", "web", "256Mi", port=8080), comp("jobs", "worker", "512Mi")],
+                 "1536Mi", "500m", 6),
+                # replicas 3x128 + 2x64 = 512, surge ONE pod of each = 192; cpu 5 + 2 = 700m -> 1000m;
+                # pods 5 + 2 surge + 2 = 9
+                ("replicas do not multiply the surge", [comp("api", "web", "128Mi", port=8080, replicas=3),
+                                                        comp("jobs", "worker", "64Mi", replicas=2)], "704Mi", "1000m", 9),
+                # a singleton is recreated, never surged: 128 + 64, and the web's surge 128
+                ("a singleton does not surge", [comp("api", "web", "128Mi", port=8080),
+                                                comp("feed", "worker", "64Mi", singleton=True)], "320Mi", "500m", 6),
+                # a cron is a Job, not a Deployment: 128 + 128 surge + 64
+                ("a cron does not surge", [comp("api", "web", "128Mi", port=8080),
+                                           comp("nightly", "cron", "64Mi", schedule="0 3 * * *")], "320Mi", "500m", 6),
+                # nothing rolls: 64 + 64, no surge term; the pod count still keeps one spare
+                ("only singletons", [comp("a", "worker", "64Mi", singleton=True),
+                                     comp("b", "web", "64Mi", port=8080, singleton=True)], "128Mi", "500m", 6),
+                # six workers: 6 x 32 replicas + 6 x 32 surge; pods 6 + 6 + 2
+                ("many workers", [comp(f"w{i}", "worker", "32Mi") for i in range(6)], "384Mi", "1500m", 14)):
+            with self.subTest(name):
+                quota = mod.derived_quota(components, None)
+                self.assertEqual(quota["requests.memory"], memory)
+                self.assertEqual(quota["limits.memory"], memory)
+                self.assertEqual(quota["requests.cpu"], cpu)
+                self.assertEqual(quota["pods"], str(pods))
 
     def test_fixture_without_a_database_omits_the_database_term(self):
         self.assert_generated()
@@ -402,10 +442,10 @@ class CatalogQuotaTest(unittest.TestCase):
         mod = _load_generator()
         web = [{"name": "web", "kind": "worker", "image": "example/web", "memory": "64Mi"}]
         db = {"size": "1Gi", "memory": "256Mi"}
-        self.assertEqual(mod.derived_quota(web, db)["requests.memory"], "448Mi")   # 64 + db 256 + dump 128
-        self.assertEqual(mod.derived_quota(web, db)["limits.memory"], "448Mi")
-        self.assertEqual(mod.derived_quota(web, dict(db, backup={"memory": "192Mi"}))["requests.memory"], "512Mi")
-        self.assertEqual(mod.derived_quota(web, db, wal=True)["requests.memory"], "512Mi")  # + sidecar 192, no dump
+        self.assertEqual(mod.derived_quota(web, db)["requests.memory"], "512Mi")   # 64 + surge 64 + db 256 + dump 128
+        self.assertEqual(mod.derived_quota(web, db)["limits.memory"], "512Mi")
+        self.assertEqual(mod.derived_quota(web, dict(db, backup={"memory": "192Mi"}))["requests.memory"], "576Mi")
+        self.assertEqual(mod.derived_quota(web, db, wal=True)["requests.memory"], "576Mi")  # + sidecar 192, no dump
         db_text = (CHART / "templates" / "database.yaml").read_text()
         self.assertIn('"memory" ($backup.memory | default "128Mi")', db_text)
 
