@@ -1,7 +1,7 @@
 # Traefik's own CRDs, vendored
 
 `apps/traefik.yaml` sets `helm.skipCrds: true` so applying the Traefik chart
-cannot overwrite the Gateway API v1.6 bundle vendored in `config/gateway-api/` (the
+cannot overwrite the Gateway API v1.7 bundle vendored in `config/gateway-api/` (the
 chart's `crds/` dir carries an older copy of it, plus the Traefik Hub CRDs Orbit does
 not run). That decision leaves Traefik's OWN CRDs uninstalled — and the chart still
 renders a `traefik.io/v1alpha1 TLSStore` from its `tlsStore:` values, so on a FRESH
