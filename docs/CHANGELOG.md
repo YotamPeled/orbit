@@ -11,6 +11,70 @@ apply`) — `make verify` stage6 then proves the live platform is the committed 
 
 ## Unreleased
 
+## v1.1.0 — tunnel ingress, cross-project connections, multi-arch images
+
+Nothing here changes an instance that changes nothing in its config or catalog, except
+where a line says "every instance".
+
+Ingress and storage (`instance/config.yaml`):
+
+- `ingress.mode: cloudflare-tunnel` (default `direct`; any other value is refused) renders,
+  together, a hardened `cloudflared` Deployment with its NetworkPolicies, a NetworkPolicy
+  that closes Traefik to everything but the tunnel and Prometheus, and Traefik as a
+  ClusterIP Service trusting forwarded headers from the pod network. It is a mode, not a
+  feature: an instance with no `features:` block does not get it. Verify stages 2, 3, 5
+  and 6 pin their requests through a port-forward to Traefik in this mode. The tunnel
+  token is the sealed Secret `cloudflared/cloudflared-tunnel-token` (key `token`).
+  HTTP-01 certificates (custom domains outside `domains.dnsZones`) are not available in it.
+- `objectStorage.region` (default: the first label of the endpoint's host) and
+  `objectStorage.pathStyle` (default `true`). The region reaches Loki and the backup and
+  restore scripts; `pathStyle` reaches Loki.
+- A project may be served at the bare `domains.primary` (`hostnames: [example.org]`):
+  covered by the wildcard certificate, now pinned by tests.
+
+Catalog:
+
+- Cross-project connections, same environment only, declared on both sides: the caller's
+  `egress.services: [{project, component, port}]` and the callee's
+  `allowFrom: [{project, component}]`. `make sync` renders a `peer-egress-<component>` and
+  a `peer-ingress-<component>` NetworkPolicy for each, and refuses one half without the
+  other, a missing project, component or port, a non-web callee, an environment the other
+  project lacks, the agent plane, the platform, and the project itself.
+- `egress.cidrs` accepts the built-in alias `public-https`: TCP 443 to the internet and to
+  no private, link-local, CGNAT, loopback, multicast or reserved range. An instance that
+  declared its own `egressTargets.public-https` must rename it.
+- `tracingExcludePaths` on a `kind: web` component: those path prefixes are served by a
+  second Ingress (`<project>-notrace`) with tracing off and the same basic-auth guard.
+
+Every instance:
+
+- The ResourceQuota counts one surge pod for every web and worker component that rolls,
+  not only the largest web: a project's api and worker shipped together no longer wait
+  on each other's quota. Quotas of projects with a worker or several web components grow.
+- The chart renders the `basic-auth` Middleware only where a protected Ingress exists.
+- Traefik's access log is JSON without the request path, the request line or any header
+  (a query string can carry a token).
+- `OrbitLogicalBackupStale` (warning): the pg_dump CronJob of a database that does not
+  archive to the bucket has no success two hours after its newest scheduled run, or was
+  never started. It follows the CronJob's own schedule.
+- `db-backup.sh`, `db-restore.sh`, `pitr-restore.sh`: dumps and bucket downloads are staged
+  under a private name and published only when whole; every `psql` stops at the first
+  error; the live load reads a dump that was written and checked to be complete first; a
+  load that ended without an answer is reported as not proven, never as rolled back.
+- Gateway API CRDs v1.6.0 → v1.7.0 (proven over a running v1.6.0 on k3s v1.36.5+k3s1 with
+  Traefik v3.5.2, and on k3s v1.37.3+k3s1). A rollback takes two applies; see
+  `clusters/platform/config/gateway-api/README.md`.
+
+Images:
+
+- `orbitd` and `orbit-desk` are built for `linux/amd64` and `linux/arm64` under one tag;
+  every tool the desk downloads is pinned by sha256 per architecture.
+- A build without `ORBITD_VERSION` fails at its first step, and an image that names no
+  release refuses every commit instead of running without a gate.
+
+Instance step: the usual bump. For the tunnel: seal the token, set `ingress.mode`, run
+`make init`, commit, apply.
+
 ## v1.0.6 (2026-12-04) — agent ergonomics & alert/reconcile clarity
 
 - `orbit_alerts_active` filters Prometheus/kube-prometheus-stack's internal `InfoInhibitor` (`severity: none`) watchdog meta-alert while keeping real alerts and `Watchdog`.
