@@ -184,9 +184,9 @@ spec:
 
     # orbit:feature databases
     - name: orbit.backups
-      # The pg_dump staleness alerts that used to live here left with the dump path itself
-      # (core v0.4.0 — the bucket chain replaced it, restore-proven by the PITR drill), so
-      # a `*-db-backup` CronJob no longer exists for them to key on. Base-backup STALENESS
+      # A database that archives to the bucket has no `*-db-backup` CronJob; one that does
+      # not (no bucket, the backups feature off, every dev database) is dumped by that
+      # CronJob, and OrbitLogicalBackupStale below watches it. Base-backup STALENESS
       # has no honest metric yet: the barman plugin does not populate
       # cluster.status.lastSuccessfulBackup, so cnpg_collector_last_available_backup_
       # timestamp reads 0 and an alert on it would page forever. Until the plugin fills it
@@ -228,6 +228,40 @@ spec:
               barman-cloud-wal-archive is returning errors. Archiving may still limp
               along, but every failure is retried WAL held on local disk.
         # orbit:end backups
+        # The chart's pg_dump CronJob (<project>-db-backup, the name is the chart's own)
+        # is the only backup of a database that does not archive to the bucket. A run that
+        # FAILS is the stock KubeJobFailed; this is the run that never finished, never
+        # started, or whose CronJob stopped being scheduled: none of them leaves a failed
+        # Job behind. Keyed on the CronJob's own schedule, not on an age: the newest
+        # scheduled run has no success two hours after it was due, or the next run has
+        # been due for two hours. `database.backup.schedule` may be weekly, and an age of
+        # 26 hours would page such a database six days out of seven. A suspended CronJob
+        # (an idle component) is not late.
+        - alert: OrbitLogicalBackupStale
+          expr: >-
+            (
+              (
+                (time() - kube_cronjob_status_last_schedule_time{cronjob=~".+-db-backup"} > 7200)
+                unless on (namespace, cronjob)
+                (kube_cronjob_status_last_successful_time{cronjob=~".+-db-backup"}
+                  >= on (namespace, cronjob)
+                  kube_cronjob_status_last_schedule_time{cronjob=~".+-db-backup"})
+              )
+              or
+              (time() - kube_cronjob_next_schedule_time{cronjob=~".+-db-backup"} > 7200)
+            )
+            and on (namespace, cronjob)
+            (kube_cronjob_spec_suspend{cronjob=~".+-db-backup"} == 0)
+          for: 15m
+          labels: {severity: warning}
+          annotations:
+            summary: "{{ $labels.namespace }}/{{ $labels.cronjob }}: the database's scheduled dump is overdue"
+            description: >-
+              The newest scheduled run of CronJob {{ $labels.cronjob }} in
+              {{ $labels.namespace }} has not succeeded two hours after it was due, or
+              its next run was never started. This dump is the database's only backup.
+              Look at the CronJob's recent Jobs and their pods, the free space on its
+              backup volume, and whether the database accepts connections.
         # A tenant database that is not serving (docs/V1.md §6.3, "DB down"). CNPG's
         # exporter runs in the instance pod; cnpg_collector_up 0 means the pod is up
         # and the database is not. It is not enough on its own: with Postgres stopped

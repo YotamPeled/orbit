@@ -15,8 +15,9 @@
 #    back if the restore itself was the mistake, and its file name is printed.
 # 3. --from: loads the file into a scratch database on the same server, prints per table
 #    the live row count beside the backup's, then replaces the live data in one
-#    transaction (pg_dump --clean --if-exists from the scratch copy | psql
-#    --single-transaction). --to: hands over to scripts/pitr-restore.sh.
+#    transaction: pg_dump --clean --if-exists of the scratch copy is written to a file
+#    in the database's pod and checked to be complete, and only then loaded (psql
+#    --single-transaction -f). --to: hands over to scripts/pitr-restore.sh.
 # 4. Proves it: the live counts equal the backup's, every relation belongs to the
 #    database's owner. Prints `RESTORED: ...` as its last line.
 #
@@ -30,8 +31,8 @@ P=$1; ENV=$2; shift 2
 FROM=""; TO=""; YES=0
 while [ $# -gt 0 ]; do
   case "$1" in
-    --from) FROM="${2:-}"; shift 2;;
-    --to) TO="${2:-}"; shift 2;;
+    --from) [ $# -ge 2 ] || usage; FROM=$2; shift 2;;
+    --to) [ $# -ge 2 ] || usage; TO=$2; shift 2;;
     --yes) YES=1; shift;;
     *) echo "unknown argument (not repeated)"; exit 2;;
   esac
@@ -64,14 +65,18 @@ fi
 # on belongs to the node, and a node that was rebuilt (or lost) comes back with an empty
 # one: until 2026-10-08 a restore looked on the volume only, so the one day the bucket
 # copy was needed, "there is no backup on this platform" was the answer (docs/V1.md §8).
-BUCKET=""; ENDPOINT=""
+BUCKET=""; ENDPOINT=""; REGION=""
 if [ -f instance/config.yaml ]; then
-  read -r BUCKET ENDPOINT < <(python3 - <<'PY'
+  read -r BUCKET ENDPOINT REGION < <(python3 - <<'PY'
 import re, yaml
 obj = (yaml.safe_load(open("instance/config.yaml", encoding="utf-8")) or {}).get("objectStorage") or {}
 bucket, endpoint = str((obj.get("buckets") or {}).get("platform") or ""), str(obj.get("endpoint") or "")
-ok = re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", bucket) and re.fullmatch(r"https://[a-z0-9.-]+(:[0-9]+)?", endpoint)
-print(bucket if ok else "-", endpoint if ok else "-")
+# the region the requests are signed for: objectStorage.region, or the first label of the
+# endpoint's host
+region = str(obj.get("region") or endpoint[len("https://"):].split(".")[0])
+ok = (re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", bucket) and re.fullmatch(r"https://[a-z0-9.-]+(:[0-9]+)?", endpoint)
+      and re.fullmatch(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?", region))
+print(*((bucket, endpoint, region) if ok else "---"))
 PY
   ) || true
   [ "$BUCKET" = "-" ] && BUCKET=""
@@ -79,7 +84,6 @@ fi
 HAVE_BUCKET=0
 if [ -n "$BUCKET" ] && [ -n "${ORBIT_S3_ACCESS_KEY:-}" ] && [ -n "${ORBIT_S3_SECRET_KEY:-}" ]; then
   HAVE_BUCKET=1
-  S3HOST=${ENDPOINT#https://}; REGION=${S3HOST%%.*}
   # the keys go to curl on stdin as a config document, never on its command line
   s3(){ printf 'user = "%s:%s"\n' "$ORBIT_S3_ACCESS_KEY" "$ORBIT_S3_SECRET_KEY" \
           | curl -q -sS -f --max-time 900 -K - --aws-sigv4 "aws:amz:$REGION:s3" "$@"; }
@@ -93,6 +97,17 @@ in_bucket(){
 for k in re.findall(r"<Key>([^<]+)</Key>", sys.stdin.read()):
     print(k.rsplit("/", 1)[-1])' 2>/dev/null | grep -E "^$C-[0-9]{8}T[0-9]{6}Z\.sql\.gz$" || true
 }
+SCRATCH="orbit_restore_$(date -u +%s)_$$"
+MADE=0; STAGE=""; POD=""
+finish(){
+  [ -n "$STAGE" ] && rm -rf "$STAGE"
+  [ "$MADE" = 1 ] && { kubectl -n "$NS" exec "$POD" -c postgres -- psql -q -v ON_ERROR_STOP=1 -d postgres -c "DROP DATABASE IF EXISTS \"$SCRATCH\"" >/dev/null 2>&1 \
+    || echo "the scratch database $SCRATCH in $NS/$C could not be dropped: DROP DATABASE \"$SCRATCH\" removes it"; }
+  return 0
+}
+trap finish EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 if [ "$FROM" = latest ]; then
   FROM=$( { ls -1 "$DIR" 2>/dev/null || true; in_bucket; } | grep -E "^$C-[0-9]{8}T[0-9]{6}Z\.sql\.gz$" | sort -u | tail -1 || true)
   [ -n "$FROM" ] || refuse "there is no backup of $NS/$C to restore, on this platform's volume or in its bucket (orbit_db_backup makes one)"
@@ -105,12 +120,19 @@ if [ ! -f "$FILE" ]; then
   KEY="orbit-backups/$NS/$FROM"
   echo "== $FROM is not on this platform's volume: fetching s3://$BUCKET/$KEY"
   mkdir -p "$DIR"
-  rm -f "$FILE.part"
-  s3 -o "$FILE.part" "$ENDPOINT/$BUCKET/$KEY" 2>/dev/null \
-    || { rm -f "$FILE.part"; refuse "there is no backup $FROM of $NS/$C on this platform's volume or in its bucket (s3://$BUCKET/$KEY)"; }
-  gzip -t "$FILE.part" 2>/dev/null || { rm -f "$FILE.part"; refuse "the bucket's copy of $FROM is not a readable gzip file"; }
-  mv "$FILE.part" "$FILE"
-  echo "fetched from the bucket: s3://$BUCKET/$KEY sha256 $(sha256sum "$FILE" | cut -c1-16)"
+  # A directory of this run's own: two restores of one file do not write into each other's
+  # download, and a run that is killed leaves nothing under the backup's name.
+  STAGE=$(umask 077; mktemp -d "$DIR/.fetch.XXXXXX")
+  s3 -o "$STAGE/$FROM" "$ENDPOINT/$BUCKET/$KEY" 2>/dev/null \
+    || refuse "there is no backup $FROM of $NS/$C on this platform's volume or in its bucket (s3://$BUCKET/$KEY)"
+  gzip -t "$STAGE/$FROM" 2>/dev/null || refuse "the bucket's copy of $FROM is not a readable gzip file"
+  SHA=$(sha256sum "$STAGE/$FROM" | cut -c1-64)
+  # ln refuses a name that exists: a file another run put there meanwhile is kept, and is
+  # used only if it is the same bytes
+  ln "$STAGE/$FROM" "$FILE" 2>/dev/null || [ "$(sha256sum "$FILE" 2>/dev/null | cut -c1-64)" = "$SHA" ] \
+    || refuse "the bucket's copy of $FROM could not be placed on this platform's volume"
+  rm -rf "$STAGE"; STAGE=""
+  echo "fetched from the bucket: s3://$BUCKET/$KEY sha256 ${SHA:0:16}"
 fi
 gzip -t "$FILE" 2>/dev/null || refuse "the backup $FROM is not a readable gzip file"
 
@@ -122,7 +144,7 @@ OWNER=$(kubectl -n "$NS" get clusters.postgresql.cnpg.io "$C" -o jsonpath='{.spe
 case "$OWNER" in *[!a-z0-9_-]*|-*|"") refuse "$NS/$C names no plain owner";; esac
 
 counts(){ # <database> -> "schema.table rows" lines, sorted
-  kubectl -n "$NS" exec -i "$POD" -c postgres -- psql -q -At -d "$1" 2>&1 >/dev/null <<'SQL' | sed -n 's/^NOTICE:  ORBIT-COUNT //p' | sort
+  kubectl -n "$NS" exec -i "$POD" -c postgres -- psql -q -At -v ON_ERROR_STOP=1 -d "$1" 2>&1 >/dev/null <<'SQL' | sed -n 's/^NOTICE:  ORBIT-COUNT //p' | sort
 DO $$ DECLARE r record; n bigint; BEGIN
   FOR r IN SELECT schemaname, tablename FROM pg_tables WHERE schemaname NOT IN ('pg_catalog','information_schema') LOOP
     EXECUTE format('SELECT count(*) FROM %I.%I', r.schemaname, r.tablename) INTO n;
@@ -140,34 +162,46 @@ if [ "$YES" = 1 ]; then
   [ -n "$PRE" ] && [ -f "$PRE" ] || refuse "the backup of the live database left no file, so the live database is not changed"
 fi
 
-SCRATCH="orbit_restore_$(date -u +%s)_$$"
-MADE=0
-finish(){
-  [ "$MADE" = 1 ] && { kubectl -n "$NS" exec "$POD" -c postgres -- psql -q -d postgres -c "DROP DATABASE IF EXISTS \"$SCRATCH\"" >/dev/null 2>&1 \
-    || echo "the scratch database $SCRATCH in $NS/$C could not be dropped: DROP DATABASE \"$SCRATCH\" removes it"; }
-  return 0
-}
-trap finish EXIT
 echo "== loading $FROM into a scratch database"
+MADE=1   # before the CREATE: one that was made and whose answer was lost is dropped too
 kubectl -n "$NS" exec "$POD" -c postgres -- psql -q -v ON_ERROR_STOP=1 -d postgres -c "CREATE DATABASE \"$SCRATCH\"" >/dev/null
-MADE=1
 gunzip -c "$FILE" | kubectl -n "$NS" exec -i "$POD" -c postgres -- psql -q -v ON_ERROR_STOP=1 -d "$SCRATCH" >/dev/null 2>&1 \
   || refuse "the backup $FROM does not load — the live database is not changed"
-WANT=$(counts "$SCRATCH")
+WANT=$(counts "$SCRATCH") || refuse "the tables of the backup $FROM could not be counted — the live database is not changed"
 [ -n "$WANT" ] || refuse "the backup $FROM holds no table — the live database is not changed"
+NOW=$(counts "$DB") || refuse "the tables of the live database could not be counted — it is not changed"
 echo "table | rows live now | rows in $FROM"
-join -a1 -a2 -e MISSING -o 0,1.2,2.2 <(counts "$DB") <(printf '%s\n' "$WANT") | awk '{print "  " $1, $2, $3}'
+join -a1 -a2 -e MISSING -o 0,1.2,2.2 <(printf '%s\n' "$NOW") <(printf '%s\n' "$WANT") | awk '{print "  " $1, $2, $3}'
 if [ "$YES" != 1 ]; then
   echo "nothing changed on the live database. With --yes its data is replaced by $FROM (what was written since is lost; a backup of the live state is taken first)."
   exit 0
 fi
 
 echo "== replacing the live data (one transaction)"
-# Both ends run in the database's own pod: nothing of the data leaves it.
-kubectl -n "$NS" exec "$POD" -c postgres -- bash -c \
-  'set -o pipefail; pg_dump -d "$1" --clean --if-exists | psql -q --single-transaction -v ON_ERROR_STOP=1 -d "$2" >/dev/null' _ "$SCRATCH" "$DB" \
-  || { echo "the load into the live database stopped; the transaction was rolled back and the live data is as it was (its backup: $(basename "$PRE"))"; exit 1; }
-GOT=$(counts "$DB")
+# Both ends run in the database's own pod: nothing of the data leaves it. The dump is
+# written to a file on the database's volume and checked to be complete BEFORE the live
+# database is touched: piped straight into psql, a pg_dump that died between two statements
+# ended the input there, and the transaction committed the DROPs with half of the data.
+# What the pod answers with: 0 loaded and committed; 10 the dump was not complete, nothing
+# was touched; 3 psql stopped at a statement and the transaction was rolled back; anything
+# else (a lost connection, a killed exec) says nothing about the transaction.
+RC=0
+kubectl -n "$NS" exec "$POD" -c postgres -- bash -c '
+  set -uo pipefail; umask 077
+  # what a killed run left on the volume
+  find /var/lib/postgresql/data -maxdepth 1 -name ".orbit-restore.*.sql" -mmin +60 -delete 2>/dev/null || true
+  dump=$(mktemp /var/lib/postgresql/data/.orbit-restore.XXXXXX.sql) || exit 10
+  trap '\''rm -f "$dump"'\'' EXIT
+  pg_dump -d "$1" --clean --if-exists --file="$dump" || exit 10
+  tail -n 20 "$dump" | grep -Fqx -- "-- PostgreSQL database dump complete" || exit 10
+  psql -q --single-transaction -v ON_ERROR_STOP=1 -d "$2" -f "$dump" >/dev/null' _ "$SCRATCH" "$DB" || RC=$?
+case "$RC" in
+  0) ;;
+  10) echo "the dump of the scratch copy was not complete, so the live database was not touched: the live data is as it was (its backup: $(basename "$PRE"))"; exit 1;;
+  3) echo "the load into the live database stopped; the transaction was rolled back and the live data is as it was (its backup: $(basename "$PRE"))"; exit 1;;
+  *) echo "RESTORE NOT PROVEN: the load into the live database ended without an answer (exit $RC), so the transaction may have committed or been rolled back. Compare $NS/$C with $FROM before another restore (the state before this one is in $(basename "$PRE"))"; exit 1;;
+esac
+GOT=$(counts "$DB") || { echo "RESTORE NOT PROVEN: the tables of $NS/$C could not be counted after the load (the state before the restore is in $(basename "$PRE"))"; exit 1; }
 echo "table | rows live after the restore"
 printf '%s\n' "$GOT" | sed 's/^/  /'
 # only the tables the backup holds are compared: a table it does not hold was left alone
@@ -176,13 +210,13 @@ if [ -n "$MISS" ]; then
   echo "RESTORE NOT PROVEN: after the load these tables do not hold the backup's rows: $(echo $MISS) (the state before the restore is in $(basename "$PRE"))"
   exit 1
 fi
-WRONG=$(kubectl -n "$NS" exec -i "$POD" -c postgres -- psql -At -d "$DB" -v owner="$OWNER" <<'SQL'
+WRONG=$(kubectl -n "$NS" exec -i "$POD" -c postgres -- psql -At -v ON_ERROR_STOP=1 -d "$DB" -v owner="$OWNER" <<'SQL'
 SELECT n.nspname || '.' || c.relname || ' (' || pg_get_userbyid(c.relowner) || ')'
 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg\_%'
   AND c.relkind IN ('r', 'p', 'S', 'v', 'm') AND pg_get_userbyid(c.relowner) <> :'owner';
 SQL
-)
+) || { echo "RESTORE NOT PROVEN: who owns the loaded relations could not be read (the state before the restore is in $(basename "$PRE"))"; exit 1; }
 if [ -n "$WRONG" ]; then
   echo "LOADED, BUT NOT OWNED BY $OWNER — the application cannot use these: $(echo $WRONG)"
   echo "fix: ALTER TABLE/SEQUENCE ... OWNER TO \"$OWNER\" for each, then check the application"

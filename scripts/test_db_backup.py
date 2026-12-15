@@ -86,6 +86,8 @@ if " exec " in line:
     if tail[0] == "bash":                              # scratch -> live, one transaction
         if env("FAKE_LOAD_FAILS") == "1":
             sys.stderr.write("ERROR:  could not load\n"); sys.exit(3)
+        if env("FAKE_LOAD_EXIT"):                      # the in-pod load ends some other way
+            sys.exit(int(env("FAKE_LOAD_EXIT")))
         (state / "live.txt").write_text("\n".join(counts_of((state / "scratch.sql").read_text())) + "\n")
         sys.exit(0)
     if "CREATE DATABASE" in joined or "DROP DATABASE" in joined:
@@ -356,6 +358,48 @@ class Restoring(unittest.TestCase):
         self.assertNotIn("RESTORED:", proc.stdout)
         self.assertEqual(box.live(), ["public.games 0", "public.winners 1"])
 
+    def test_how_the_load_ended_decides_what_is_said_about_the_live_data(self):
+        """The dump of the scratch copy is written and checked in the pod before the live
+        database is touched. Only two endings prove the live data is as it was: the dump was
+        not complete (10: psql never ran) and psql stopped at a statement (3: rolled back).
+        Any other ending (a lost connection, a killed exec) proves nothing, and saying
+        "rolled back" for it would call a committed restore undone."""
+        for code, says, as_it_was in ((10, "the live database was not touched", True),
+                                      (3, "the transaction was rolled back and the live data is as it was", True),
+                                      (1, "RESTORE NOT PROVEN: the load into the live database ended without an answer (exit 1)", False),
+                                      (137, "RESTORE NOT PROVEN: the load into the live database ended without an answer (exit 137)", False)):
+            with self.subTest(code=code):
+                box = Box(self)
+                name = self.backed_up(box)
+                self.lose_the_games(box)
+                proc = box.run(RESTORE, "demo", "prod", "--from", name, "--yes", FAKE_LOAD_EXIT=str(code))
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertIn(says, proc.stdout)
+                self.assertEqual("as it was" in proc.stdout, as_it_was)
+                self.assertNotIn("RESTORED:", proc.stdout)
+                self.assertIn("its backup: demo-db-" if as_it_was else "the state before this one is in demo-db-", proc.stdout)
+
+    def test_the_dump_is_complete_on_the_volume_before_the_live_database_is_loaded(self):
+        """Piped, a pg_dump that died between two statements ended psql's input there and the
+        transaction committed the DROPs with half of the data."""
+        text = RESTORE.read_text(encoding="utf-8")
+        load = text[text.index('echo "== replacing the live data'):text.index('GOT=$(counts "$DB")')]
+        self.assertNotRegex(load, r"pg_dump[^\n]*\|\s*psql")
+        dumped, checked, loaded = (load.index("pg_dump -d"), load.index("PostgreSQL database dump complete"),
+                                   load.index("psql -q --single-transaction"))
+        self.assertLess(dumped, checked)
+        self.assertLess(checked, loaded)
+        self.assertIn('-f "$dump"', load)
+
+    def test_a_flag_with_no_value_is_a_usage_error(self):
+        box = Box(self)
+        for args in (("demo", "prod", "--from"), ("demo", "prod", "--to"), ("demo", "prod", "--yes", "--from")):
+            with self.subTest(args=args):
+                proc = box.run(RESTORE, *args)
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                self.assertIn("usage: db-restore.sh", proc.stdout)
+        self.assertEqual(box.calls(), [])
+
     def test_tables_not_owned_by_the_owner_are_reported_not_called_restored(self):
         box = Box(self)
         name = self.backed_up(box)
@@ -394,13 +438,14 @@ elif "-o" in argv:
 """
     KEYS = {"ORBIT_S3_ACCESS_KEY": "AKIAFIXTURE", "ORBIT_S3_SECRET_KEY": "fixture-secret-value"}
 
-    def with_bucket(self, box):
+    def with_bucket(self, box, region=None):
         stub = box.tmp / "bin" / "curl"
         stub.write_text(self.BUCKET_CURL, newline="\n")
         stub.chmod(0o755)
         (box.tmp / "instance").mkdir()
         (box.tmp / "instance" / "config.yaml").write_text(
-            "objectStorage:\n  endpoint: https://fsn1.example.invalid\n  buckets:\n    platform: fixture-platform\n")
+            "objectStorage:\n  endpoint: https://fsn1.example.invalid\n" + (f"  region: {region}\n" if region else "")
+            + "  buckets:\n    platform: fixture-platform\n")
         proc = box.run(BACKUP, "demo-prod", "demo-db", **self.KEYS)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         (name,) = box.files()
@@ -436,6 +481,55 @@ elif "-o" in argv:
                 self.assertNotIn("fixture-secret-value", log + proc.stdout + proc.stderr)
                 self.assertIn('user = "AKIAFIXTURE:fixture-secret-value"', (box.state / "curl.stdin").read_text())
                 self.assertIn(name, box.files(), "the fetched file is kept on the volume")
+
+    def test_the_bucket_requests_are_signed_for_the_configured_region(self):
+        """objectStorage.region names the region a request is signed for; without it the
+        first label of the endpoint's host is the region, as it always was. Both scripts."""
+        for region, want in ((None, "aws:amz:fsn1:s3"), ("eu-central", "aws:amz:eu-central:s3"), ("us-east-1", "aws:amz:us-east-1:s3")):
+            with self.subTest(region=region):
+                box = Box(self)
+                name = self.with_bucket(box, region=region)
+                signed = [l for l in (box.state / "curl.log").read_text().splitlines() if "--aws-sigv4" in l]
+                self.assertTrue(signed)
+                self.assertTrue(all(f"--aws-sigv4 {want} " in l for l in signed), signed)
+                shutil.rmtree(box.backups)
+                (box.state / "curl.log").unlink()
+                proc = box.run(RESTORE, "demo", "prod", "--from", name, **self.KEYS)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                signed = [l for l in (box.state / "curl.log").read_text().splitlines() if "--aws-sigv4" in l]
+                self.assertTrue(signed)
+                self.assertTrue(all(f"--aws-sigv4 {want} " in l for l in signed), signed)
+
+    def test_a_region_that_is_not_a_plain_name_means_no_bucket(self):
+        """The region lands on curl's command line: one that is not a name is not passed on."""
+        for region in ("'eu central'", "'a:b'", "'-x'", "'$(id)'", "[a]"):
+            with self.subTest(region=region):
+                box = Box(self)
+                stub = box.tmp / "bin" / "curl"
+                stub.write_text(self.BUCKET_CURL, newline="\n")
+                stub.chmod(0o755)
+                (box.tmp / "instance").mkdir()
+                (box.tmp / "instance" / "config.yaml").write_text(
+                    f"objectStorage:\n  endpoint: https://fsn1.example.invalid\n  region: {region}\n  buckets:\n    platform: fixture-platform\n")
+                proc = box.run(BACKUP, "demo-prod", "demo-db", **self.KEYS)
+                self.assertFalse((box.state / "curl.log").exists(), "nothing is sent with a region that is not a name")
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                shutil.rmtree(box.backups)
+                proc = box.run(RESTORE, "demo", "prod", "--from", "latest", **self.KEYS)
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                self.assertFalse((box.state / "curl.log").exists())
+
+    def test_a_fetch_that_is_cut_short_leaves_nothing_under_the_backups_name(self):
+        """The download goes to a directory of the run's own and gets the backup's name only
+        once it is a whole gzip file: nothing half-fetched is ever found by a later restore."""
+        box = Box(self)
+        name = self.with_bucket(box)
+        shutil.rmtree(box.backups)
+        proc = box.run(RESTORE, "demo", "prod", "--from", name, FAKE_BUCKET_CORRUPTS="1", **self.KEYS)
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertEqual(box.files(), [], "neither the file nor the run's own directory is left")
+        text = RESTORE.read_text(encoding="utf-8")
+        self.assertNotIn('"$FILE.part"', text, "one fixed name was shared by every run fetching that backup")
 
     def test_a_backup_on_the_volume_is_used_without_asking_the_bucket_for_it(self):
         box = Box(self)

@@ -41,29 +41,27 @@ DB=$(kubectl -n "$NS" get clusters.postgresql.cnpg.io "$C" -o jsonpath='{.spec.b
 case "$DB" in *[!a-z0-9_-]*|-*|"") refuse "$NS/$C names no plain database";; esac
 
 mkdir -p "$DIR"; chmod 700 "$DIR"
-STAMP=$(date -u +%Y%m%dT%H%M%SZ)
-FILE="$DIR/$C-$STAMP.sql.gz"
-# A backup never takes the name of one that exists. Names are stamped to the second, and
-# the backup a restore takes first ("the state before") could be stamped in the second of
-# the very backup being restored: it overwrote it, here and in the bucket, and the restore
-# then loaded the state it was meant to undo and called it RESTORED (seen in
-# test_db_backup.py on a fast machine, 2026-10-09, docs/V1.md §8).
-while [ -e "$FILE" ]; do
-  sleep 1
-  STAMP=$(date -u +%Y%m%dT%H%M%SZ)
-  FILE="$DIR/$C-$STAMP.sql.gz"
-done
+# The dump is written under a name of this run's own (never a backup's name) and takes a
+# backup's name only at the very end, once it is proven, in one step that cannot replace
+# a file that is there. Until then nothing in the directory looks like a backup of this
+# run, and a run that dies leaves a `.part` the sweep at the end of a later run removes.
+PART=$(umask 077; mktemp "$DIR/.backup.XXXXXX.part")
+REFUSED="$DIR/$C-$(date -u +%Y%m%dT%H%M%SZ)-$$.sql.gz.refused"
+FILE=""
 WORK=$(mktemp -d)
 SCRATCH="orbit_verify_$(date -u +%s)_$$"
 MADE_SCRATCH=0
 finish(){
   if [ "$MADE_SCRATCH" = 1 ]; then
-    kubectl -n "$NS" exec "$POD" -c postgres -- psql -q -d postgres -c "DROP DATABASE IF EXISTS \"$SCRATCH\"" >/dev/null 2>&1 \
+    kubectl -n "$NS" exec "$POD" -c postgres -- psql -q -v ON_ERROR_STOP=1 -d postgres -c "DROP DATABASE IF EXISTS \"$SCRATCH\"" >/dev/null 2>&1 \
       || echo "the scratch database $SCRATCH in $NS/$C could not be dropped: DROP DATABASE \"$SCRATCH\" removes it"
   fi
+  [ -z "$PART" ] || rm -f "$PART"
   rm -rf "$WORK"
 }
 trap finish EXIT
+# A dump that is not a backup is kept for inspection, under a name nothing takes for one.
+keep_refused(){ mv "$PART" "$REFUSED" 2>/dev/null || true; PART=""; }
 
 # Per-table row counts as "schema.table rows" lines, sorted. The DO block's NOTICE lines
 # are the only thing read from stderr.
@@ -79,7 +77,7 @@ echo "== dumping $NS/$C (database $DB) from $POD"
 # are taken in the same transaction. stdout carries the compressed dump and nothing else.
 ( umask 077
   kubectl -n "$NS" exec -i "$POD" -c postgres -- env PGDATABASE="$DB" psql -q -At -v ON_ERROR_STOP=1 -d "$DB" \
-    > "$FILE.part" 2> "$WORK/dump.err" <<SQL
+    > "$PART" 2> "$WORK/dump.err" <<SQL
 BEGIN ISOLATION LEVEL REPEATABLE READ;
 SELECT pg_export_snapshot() AS snap \gset
 \setenv ORBIT_SNAPSHOT :snap
@@ -87,57 +85,73 @@ SELECT pg_export_snapshot() AS snap \gset
 $COUNT_SQL
 COMMIT;
 SQL
-) || { mv "$FILE.part" "$FILE.refused" 2>/dev/null || true; refuse "the dump of $NS/$C did not finish (nothing is deleted or changed)"; }
-if ! grep -qx 'ORBIT-DUMP-OK' "$WORK/dump.err" || ! gzip -t "$FILE.part" 2>/dev/null; then
-  mv "$FILE.part" "$FILE.refused"
-  refuse "pg_dump of $NS/$C failed or wrote a broken file (kept as $(basename "$FILE.refused"))"
+) || { keep_refused; refuse "the dump of $NS/$C did not finish (nothing is deleted or changed)"; }
+if ! grep -qx 'ORBIT-DUMP-OK' "$WORK/dump.err" || ! gzip -t "$PART" 2>/dev/null; then
+  keep_refused
+  refuse "pg_dump of $NS/$C failed or wrote a broken file (kept as $(basename "$REFUSED"))"
 fi
 counts_of "$WORK/dump.err" > "$WORK/live.txt"
 
 echo "== restoring the dump into a scratch database on the same server"
-kubectl -n "$NS" exec "$POD" -c postgres -- psql -q -v ON_ERROR_STOP=1 -d postgres -c "CREATE DATABASE \"$SCRATCH\"" >/dev/null
+# Marked before it is made: a CREATE that fails half way is still dropped on the way out.
 MADE_SCRATCH=1
+kubectl -n "$NS" exec "$POD" -c postgres -- psql -q -v ON_ERROR_STOP=1 -d postgres -c "CREATE DATABASE \"$SCRATCH\"" >/dev/null
 RESTORED=1
-gunzip -c "$FILE.part" | kubectl -n "$NS" exec -i "$POD" -c postgres -- psql -q -v ON_ERROR_STOP=1 -d "$SCRATCH" \
+gunzip -c "$PART" | kubectl -n "$NS" exec -i "$POD" -c postgres -- psql -q -v ON_ERROR_STOP=1 -d "$SCRATCH" \
   >/dev/null 2> "$WORK/restore.err" || RESTORED=0
 if [ "$RESTORED" = 1 ]; then
   kubectl -n "$NS" exec -i "$POD" -c postgres -- psql -q -At -v ON_ERROR_STOP=1 -d "$SCRATCH" \
     >/dev/null 2> "$WORK/scratch.err" <<<"$COUNT_SQL" || RESTORED=0
 fi
 if [ "$RESTORED" != 1 ]; then
-  mv "$FILE.part" "$FILE.refused"
+  keep_refused
   # the server's own first error line says which object; a row's data is never in it
   WHY=$(grep -m1 -E '^(psql:.*)?ERROR:' "$WORK/restore.err" "$WORK/scratch.err" 2>/dev/null | sed 's/^[^:]*://' | cut -c1-240 || true)
-  refuse "the dump of $NS/$C does not restore (${WHY:-the restore stopped}) — it is not a backup (kept as $(basename "$FILE.refused"))"
+  refuse "the dump of $NS/$C does not restore (${WHY:-the restore stopped}) — it is not a backup (kept as $(basename "$REFUSED"))"
 fi
 counts_of "$WORK/scratch.err" > "$WORK/restored.txt"
 echo "table | rows in the database | rows restored from the dump"
 join -a1 -a2 -e MISSING -o 0,1.2,2.2 "$WORK/live.txt" "$WORK/restored.txt" | awk '{print "  " $1, $2, $3}'
 if ! cmp -s "$WORK/live.txt" "$WORK/restored.txt"; then
-  mv "$FILE.part" "$FILE.refused"
-  refuse "the dump of $NS/$C restores with different row counts — it is not a backup (kept as $(basename "$FILE.refused"))"
+  keep_refused
+  refuse "the dump of $NS/$C restores with different row counts — it is not a backup (kept as $(basename "$REFUSED"))"
 fi
 TABLES=$(grep -c . "$WORK/live.txt" || true)
 ROWS=$(awk '{n += $2} END {print n + 0}' "$WORK/live.txt")
-mv "$FILE.part" "$FILE"
+# A backup never takes the name of one that exists. Names are stamped to the second, and
+# the backup a restore takes first ("the state before") could be stamped in the second of
+# the very backup being restored: it overwrote it, here and in the bucket, and the restore
+# then loaded the state it was meant to undo and called it RESTORED (seen in
+# test_db_backup.py on a fast machine, 2026-10-09, docs/V1.md §8). A hard link is made
+# or refused in one step, so two runs in one second cannot both pass a look-then-rename.
+for _ in $(seq 1 30); do
+  NAME="$DIR/$C-$(date -u +%Y%m%dT%H%M%SZ).sql.gz"
+  if ln "$PART" "$NAME" 2>/dev/null; then FILE="$NAME"; rm -f "$PART"; PART=""; break; fi
+  sleep 1
+done
+[ -n "$FILE" ] || refuse "the dump of $NS/$C is proven but no backup name was free in $DIR after 30 seconds — nothing was published"
 SHA=$(sha256sum "$FILE" | cut -d' ' -f1)
 
 # --- the copy in the bucket -------------------------------------------------------------
-BUCKET=""; ENDPOINT=""
+# The region requests are signed for is objectStorage.region when the instance names one,
+# and otherwise the first label of the endpoint's host (what scripts/instance-init.py
+# renders for Loki): one reading of the config, wherever a region is needed.
+BUCKET=""; ENDPOINT=""; REGION=""
 if [ -f instance/config.yaml ]; then
-  read -r BUCKET ENDPOINT < <(python3 - <<'PY'
+  read -r BUCKET ENDPOINT REGION < <(python3 - <<'PY'
 import re, yaml
 obj = (yaml.safe_load(open("instance/config.yaml", encoding="utf-8")) or {}).get("objectStorage") or {}
 bucket, endpoint = str((obj.get("buckets") or {}).get("platform") or ""), str(obj.get("endpoint") or "")
-ok = re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", bucket) and re.fullmatch(r"https://[a-z0-9.-]+(:[0-9]+)?", endpoint)
-print(bucket if ok else "-", endpoint if ok else "-")
+region = str(obj.get("region") or endpoint[len("https://"):].split(".")[0])
+ok = (re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", bucket) and re.fullmatch(r"https://[a-z0-9.-]+(:[0-9]+)?", endpoint)
+      and re.fullmatch(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?", region))
+print(bucket if ok else "-", endpoint if ok else "-", region if ok else "-")
 PY
   ) || true
   [ "$BUCKET" = "-" ] && BUCKET=""
 fi
 WHERE="$FILE"
 if [ -n "$BUCKET" ] && [ -n "${ORBIT_S3_ACCESS_KEY:-}" ] && [ -n "${ORBIT_S3_SECRET_KEY:-}" ]; then
-  HOST=${ENDPOINT#https://}; REGION=${HOST%%.*}
   KEY="orbit-backups/$NS/$(basename "$FILE")"
   # the keys go to curl on stdin as a config document, never on its command line
   s3(){ printf 'user = "%s:%s"\n' "$ORBIT_S3_ACCESS_KEY" "$ORBIT_S3_SECRET_KEY" \

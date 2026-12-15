@@ -8,10 +8,10 @@
 #    namespace, recovered to --to (recoveryTarget.targetTime) — the same mechanism
 #    scripts/pitr-drill.sh proves on every run.
 # 2. Prints, per table, the live row count beside the restored one, and stops unless --yes.
-# 3. With --yes: dumps the application database from the restored copy and loads it into
-#    the LIVE primary in one transaction (pg_dump --clean --if-exists | psql
-#    --single-transaction), so the live database ends with exactly the restored data. Writes
-#    made after --to are lost; that is what restoring to a point means.
+# 3. With --yes: dumps the application database from the restored copy to a verified temp
+#    file, stages and checksums it on the LIVE primary, and loads it in one transaction
+#    (psql --single-transaction -f), so the live database ends with exactly the restored
+#    data. Writes made after --to are lost; that is what restoring to a point means.
 # 4. Prints the per-table counts after, and deletes the throwaway namespace.
 #
 # Run from the instance repo root through the desk (scripts/desk.sh), with the sops key
@@ -67,9 +67,10 @@ if kubectl get ns "$NS" >/dev/null 2>&1; then
     echo "It is taken away by the next run once it is 30 minutes old."; exit 2
   fi
 fi
-SEALED_COPY=""; DONE=0
+SEALED_COPY=""; DUMP_TMP=""; DONE=0
 finish(){
   [ -n "$SEALED_COPY" ] && rm -f "$SEALED_COPY"
+  [ -n "$DUMP_TMP" ] && rm -f "$DUMP_TMP"
   if [ "$DONE" = 1 ]; then kubectl delete ns "$NS" --wait=false >/dev/null 2>&1 || true
   else
     # A run that did not finish says what its scratch copy looked like and takes it away.
@@ -179,7 +180,7 @@ done
 RPOD=$(kubectl -n "$NS" get pod -l cnpg.io/cluster=restored,cnpg.io/instanceRole=primary -o jsonpath='{.items[0].metadata.name}')
 
 counts(){ # <namespace> <pod> -> "schema.table rows" lines, exact counts
-  kubectl -n "$1" exec -i "$2" -c postgres -- psql -d "$DBNAME" -At 2>&1 <<'SQL' | sed -n 's/^NOTICE:  //p'
+  kubectl -n "$1" exec -i "$2" -c postgres -- psql -d "$DBNAME" -At -v ON_ERROR_STOP=1 2>&1 <<'SQL' | sed -n 's/^NOTICE:  //p'
 DO $$ DECLARE r record; n bigint; BEGIN
   FOR r IN SELECT schemaname, tablename FROM pg_tables WHERE schemaname NOT IN ('pg_catalog','information_schema') ORDER BY 1,2 LOOP
     EXECUTE format('SELECT count(*) FROM %I.%I', r.schemaname, r.tablename) INTO n;
@@ -200,15 +201,34 @@ echo "== loading the restored data into the live primary (one transaction)"
 # back and the leaderboard answered 500 until the owners were fixed by hand (docs/V1.md
 # §8). The restored copy is a physical recovery of the same cluster, so its roles are the
 # live database's roles.
-kubectl -n "$NS" exec "$RPOD" -c postgres -- pg_dump -d "$DBNAME" --clean --if-exists \
-  | kubectl -n "$SRC_NS" exec -i "$PRIMARY" -c postgres -- psql -d "$DBNAME" -q --single-transaction -v ON_ERROR_STOP=1 >/dev/null
+# Materialize and verify the full pg_dump BEFORE touching the live primary — streaming
+# `pg_dump --clean | psql --single-transaction` could commit a truncated dump after DROP
+# if pg_dump or the kubectl exec stream failed at a statement boundary.
+DUMP_TMP=$(umask 077; mktemp "${TMPDIR:-/tmp}/orbit-pitr-dump.XXXXXX.sql")
+kubectl -n "$NS" exec "$RPOD" -c postgres -- pg_dump -d "$DBNAME" --clean --if-exists > "$DUMP_TMP"
+[ -s "$DUMP_TMP" ] || { echo "FAIL: pg_dump from restored cluster produced an empty file; live database unchanged"; exit 1; }
+tail -n 20 "$DUMP_TMP" | grep -Fqx -- '-- PostgreSQL database dump complete' \
+  || { echo "FAIL: pg_dump from restored cluster is missing completion footer; live database unchanged"; exit 1; }
+DUMP_SHA=$(sha256sum "$DUMP_TMP" | cut -d' ' -f1)
+kubectl -n "$SRC_NS" exec -i "$PRIMARY" -c postgres -- bash -c '
+  set -euo pipefail
+  umask 077
+  find /var/lib/postgresql/data -maxdepth 1 -name ".orbit-pitr.*.sql" -mmin +60 -delete 2>/dev/null || true
+  remote_tmp=$(mktemp /var/lib/postgresql/data/.orbit-pitr.XXXXXX.sql)
+  trap '\''rm -f "$remote_tmp"'\'' EXIT
+  cat > "$remote_tmp"
+  got_sha=$(sha256sum "$remote_tmp" | cut -d" " -f1)
+  [ "$got_sha" = "$2" ] || { echo "staged dump sha256 mismatch; live database unchanged" >&2; exit 1; }
+  psql -d "$1" -q --single-transaction -v ON_ERROR_STOP=1 -f "$remote_tmp" >/dev/null
+' _ "$DBNAME" "$DUMP_SHA" < "$DUMP_TMP"
+rm -f "$DUMP_TMP"; DUMP_TMP=""
 echo "== rows: live after the restore"
 counts "$SRC_NS" "$PRIMARY" | awk '{print "  " $1, $2}'
 # Prove the application can still use what was loaded: every relation outside the system
 # schemas belongs to the database's owner, as initdb made it.
 OWNER=$(kubectl -n "$SRC_NS" get cluster "$P-db" -o jsonpath='{.spec.bootstrap.initdb.owner}')
 case "$OWNER" in *[!a-z0-9_-]*|-*|*-|"") echo "the owner in the Cluster spec is not a catalog id — ownership not verified"; exit 1;; esac
-WRONG=$(kubectl -n "$SRC_NS" exec -i "$PRIMARY" -c postgres -- psql -d "$DBNAME" -At -v owner="$OWNER" <<'SQL'
+WRONG=$(kubectl -n "$SRC_NS" exec -i "$PRIMARY" -c postgres -- psql -d "$DBNAME" -At -v ON_ERROR_STOP=1 -v owner="$OWNER" <<'SQL'
 SELECT n.nspname || '.' || c.relname || ' (' || pg_get_userbyid(c.relowner) || ')'
 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg\_%'
