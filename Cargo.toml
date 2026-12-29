@@ -1,0 +1,38 @@
+[package]
+name = "orbit"
+version = "2.0.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[dependencies]
+age = "0.13.0"
+anyhow = "1.0.105"
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "form", "query"] }
+base64 = "0.23.1"
+bollard = "0.22.0"
+clap = { version = "4.6.10", features = ["derive"] }
+flate2 = "1.2.0"
+futures-util = "0.3.34"
+getrandom = "0.4.4"
+hex = "0.4.3"
+jiff = "1.1.1"
+libc = "0.2.192"
+openssl = { version = "0.10.83", features = ["vendored"] }
+opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["logs", "gen-tonic-messages"] }
+prost = "0.14.6"
+reqwest = { version = "0.13.5", default-features = false, features = ["json"] }
+resvg = "0.51"
+rmcp = { version = "3.17.0", features = ["server", "transport-io", "macros"] }
+rquickjs = "0.15"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+schemars = "1.2.3"
+serde = { version = "1.0.230", features = ["derive"] }
+serde-saphyr = "3.2.0"
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "time", "process", "signal", "sync", "fs"] }
+webauthn-rs = { version = "0.5", features = ["conditional-ui"] }
+
+[profile.release]
+strip = true
+lto = "thin"

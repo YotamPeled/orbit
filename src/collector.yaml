@@ -1,0 +1,64 @@
+# Written by Orbit; edits are overwritten. Every record leaves here labelled with project, environment and service.
+extensions:
+  file_storage: {directory: @DIR@/collector, create_directory: true}
+receivers:
+  journald:
+    storage: file_storage
+    start_at: end
+    matches: [{_SYSTEMD_UNIT: docker.service}]
+    operators:
+      - {type: filter, expr: 'body.ORBIT_PROJECT == nil or body.MESSAGE == nil'}
+      - {type: move, from: body.ORBIT_PROJECT, to: 'resource["project"]'}
+      - {type: move, from: body.ORBIT_ENV, to: 'resource["environment"]'}
+      - {type: move, from: body.ORBIT_SERVICE, to: 'resource["service"]'}
+      - {type: move, if: 'body.ORBIT_RELEASE != nil', from: body.ORBIT_RELEASE, to: 'attributes["release"]'}
+      - {type: move, from: body.MESSAGE, to: body}
+  hostmetrics:
+    collection_interval: 15s
+    scrapers:
+      cpu: {metrics: {system.cpu.time: {enabled: false}, system.cpu.utilization: {enabled: true}}}
+      memory: {metrics: {system.memory.utilization: {enabled: true}}}
+      load: {}
+      disk: {exclude: {devices: ['^loop', '^ram'], match_type: regexp}}
+      network: {exclude: {interfaces: ['^veth', '^br-', '^docker', '^lo$$'], match_type: regexp}, metrics: {system.network.connections: {enabled: false}}}
+      filesystem: {metrics: {system.filesystem.utilization: {enabled: true}}, include_fs_types: {fs_types: [ext4, xfs, btrfs], match_type: strict}}
+  docker_stats:
+    endpoint: unix:///var/run/docker.sock
+    collection_interval: 15s
+    container_labels_to_resource_attributes: [{strict: orbit.project}, {strict: orbit.env}, {strict: orbit.service}, {strict: orbit.release}]
+    metrics: {container.memory.anon: {enabled: true}, container.restarts: {enabled: true}, container.uptime: {enabled: true}, container.cpu.throttling_data.throttled_time: {enabled: true}, container.cpu.usage.kernelmode: {enabled: false}, container.cpu.usage.usermode: {enabled: false}, container.memory.percent: {enabled: false}}
+  prometheus:
+    config:
+      scrape_configs:
+        - job_name: proxy
+          scrape_interval: 15s
+          static_configs: [{targets: ["127.0.0.1:8082"]}]
+          metric_relabel_configs:
+            - {source_labels: [__name__], regex: 'traefik_service_.*', action: keep}
+            - {source_labels: [service], regex: '([^_]+)_([^_]+)_([^_]+)@file', target_label: project, replacement: '$$1'}
+            - {source_labels: [service], regex: '([^_]+)_([^_]+)_([^_]+)@file', target_label: environment, replacement: '$$2'}
+            - {source_labels: [service], regex: '([^_]+)_([^_]+)_([^_]+)@file', target_label: service, replacement: '$$3'}
+processors:
+  batch: {timeout: 2s}
+  transform/containers:
+    metric_statements:
+      - context: resource
+        statements:
+          - set(attributes["project"], attributes["container.label.orbit.project"])
+          - set(attributes["environment"], attributes["container.label.orbit.env"])
+          - set(attributes["service"], attributes["container.label.orbit.service"])
+          - set(attributes["release"], attributes["container.label.orbit.release"])
+          - keep_keys(attributes, ["project", "environment", "service", "release", "container.name"])
+  # values of secrets never reach the store, so no dashboard can show them
+  transform/hide: {log_statements: [{context: log, statements: @HIDE@}]}
+exporters:
+  otlphttp/metrics: {metrics_endpoint: "http://127.0.0.1:8428/opentelemetry/v1/metrics"}
+  otlphttp/logs: {logs_endpoint: "http://127.0.0.1:9428/insert/opentelemetry/v1/logs"}
+service:
+  extensions: [file_storage]
+  telemetry: {metrics: {level: none}}
+  pipelines:
+    metrics/server: {receivers: [hostmetrics], processors: [batch], exporters: [otlphttp/metrics]}
+    metrics/containers: {receivers: [docker_stats], processors: [transform/containers, batch], exporters: [otlphttp/metrics]}
+    metrics/proxy: {receivers: [prometheus], processors: [batch], exporters: [otlphttp/metrics]}
+    logs: {receivers: [journald], processors: [transform/hide, batch], exporters: [otlphttp/logs]}
